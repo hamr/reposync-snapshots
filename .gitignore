@@ -1,0 +1,6 @@
+# $ROOT defaults to the directory holding the script, so running it in place puts
+# these here.  None of it belongs in version control.
+/snapshots/
+/dnf/cache/
+/dnf/createrepo-cache/
+.lock

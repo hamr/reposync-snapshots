@@ -1,0 +1,354 @@
+# reposync-snapshot
+
+Dated, immutable snapshots of an RPM repository, mirrored with `dnf reposync`.
+
+A plain `reposync --delete --newest-only` keeps exactly one mutable copy of upstream —
+yesterday's package set is gone the moment you resync. This wrapper keeps every sync as
+a separate directory:
+
+```
+snapshots/sdr-sle-15-sp6-module-basesystem/
+  2026-11-19.0/
+  2026-11-20.0/
+  2026-11-20.1/
+  latest -> 2026-11-20.1
+```
+
+Each snapshot is a complete, standalone repository you can point dnf at. Unchanged
+packages are hardlinked from the previous snapshot, so a snapshot costs only its delta
+on disk and is not re-downloaded.
+
+## Requirements
+
+RHEL/SLE-family Linux with GNU coreutils, plus:
+
+- `dnf` with the reposync plugin (`dnf-plugins-core`)
+- `createrepo_c`
+- `flock` (`util-linux`)
+- `awk`
+
+The snapshot tree must sit on a single filesystem — hardlinks cannot cross devices. It
+does **not** need to share a filesystem with the project root, since snapshots only
+hardlink to each other, never back to the config. The script fails with a clear message
+rather than silently making full copies.
+
+## Setup
+
+The script derives its root from its own location, and expects a dnf configuration
+beneath it:
+
+```
+<root>/
+  reposync-snapshot
+  dnf/
+    dnf.conf            # required
+    repos.d/            # required — repo definitions
+    vars/
+    cache/
+    createrepo-cache/   # created automatically
+  snapshots/            # created automatically; relocate with --snapshot-root
+    .lock               # created automatically
+```
+
+Snapshots are bulk data, so they frequently belong on a different volume from the
+config. `--snapshot-root` moves the whole tree:
+
+```sh
+reposync-snapshot --snapshot-root /srv/mirror/snapshots sdr-sle-15-sp6-module-basesystem
+# -> /srv/mirror/snapshots/sdr-sle-15-sp6-module-basesystem/2026-11-20.0/
+```
+
+Relative paths are resolved against the current directory, and the directory is created
+if missing.
+
+A minimal `dnf/dnf.conf`, with absolute paths (dnf does not resolve these relative to
+the config file):
+
+```ini
+[main]
+cachedir=/home/hamr/src/reposync-sdr/dnf/cache
+keepcache=1
+max_parallel_downloads=10
+reposdir=/home/hamr/src/reposync-sdr/dnf/repos.d
+varsdir=/home/hamr/src/reposync-sdr/dnf/vars
+```
+
+Use `--root` / `--conf` if you keep the script somewhere else.
+
+### Repo ids must be unique
+
+Before syncing anything, the script scans every `[section]` header in
+`dnf/repos.d/*.repo` and refuses to run if any repo id is defined more than once:
+
+```
+$ reposync-snapshot sdr-sle-15-sp6-module-basesystem
+reposync-snapshot: repo id defined more than once:
+  sdr-sle-15-sp6-module-basesystem
+    dnf/repos.d/sdr-mirror.repo:2
+    dnf/repos.d/sdr.repo:1
+reposync-snapshot: refusing to sync an ambiguous repo id
+```
+
+dnf resolves such a conflict silently, so which `baseurl` you actually mirrored would
+be a guess — and a snapshot whose origin is a guess is worthless for pinning a build.
+The check is global: a duplicate among repos you are *not* syncing still blocks the
+run, because the same ambiguity will bite the next person. Commented-out headers and
+`[main]` are ignored. There is no override — fix `repos.d`.
+
+If `repos.d` holds no `.repo` files at all, the script warns and continues, on the
+assumption the repo is defined in `dnf.conf` itself.
+
+## Usage
+
+```
+reposync-snapshot [options] REPOID
+```
+
+One repository per invocation. Snapshot into today's next sequence number:
+
+```
+$ reposync-snapshot sdr-sle-15-sp6-module-basesystem
+reposync-snapshot: seeding 2026-11-20.0 from 2026-11-19.0
+reposync-snapshot: syncing sdr-sle-15-sp6-module-basesystem into …/2026-11-20.0
+reposync-snapshot: regenerating metadata
+reposync-snapshot: sdr-sle-15-sp6-module-basesystem/2026-11-20.0 complete (4213 rpms)
+```
+
+See exactly what would happen, without touching anything:
+
+```
+$ reposync-snapshot --dry-run sdr-sle-15-sp6-module-basesystem
+root:     /home/hamr/src/reposync-sdr
+snaproot: /home/hamr/src/reposync-sdr/snapshots
+conf:     /home/hamr/src/reposync-sdr/dnf/dnf.conf
+repo:     sdr-sle-15-sp6-module-basesystem
+snapshot: …/snapshots/sdr-sle-15-sp6-module-basesystem/2026-11-20.1  (currently: absent)
+seed:     2026-11-20.0
+keep:     all
+reposync:    dnf -c …/dnf.conf reposync --repoid=… --delete --newest-only …
+createrepo:  createrepo_c --cachedir … -x .meta/\* …
+latest:      …/snapshots/sdr-sle-15-sp6-module-basesystem/latest -> 2026-11-20.1
+```
+
+### Options
+
+| Option | Effect |
+|---|---|
+| `-s, --snapshot ID` | Create or resume this ID (`YYYY-MM-DD.N`). Default: today, next free N. |
+| `--retry` | Resume an ID left `failed` or `in_progress`; does not re-seed. |
+| `--force` | Discard an existing ID, complete or not, and rebuild it. |
+| `-r, --root DIR` | Project root. Default: the directory containing the script. |
+| `--snapshot-root DIR` | Where snapshot trees live. Default: `ROOT/snapshots`. May be a separate filesystem. |
+| `-c, --conf FILE` | dnf config. Default: `ROOT/dnf/dnf.conf`. |
+| `-a, --arch ARCH` | Architecture to sync, repeatable. Default: `x86_64` and `noarch`. |
+| `--seed ID` | Seed from this snapshot instead of the newest complete one. |
+| `--no-seed` | Start from an empty directory and download everything. |
+| `-k, --keep N` | Keep the newest N complete snapshots; prune older. Default: keep all. |
+| `-n, --dry-run` | Report the plan and exit. |
+| `--no-createrepo` | Skip metadata regeneration. |
+| `--no-latest` | Leave the `latest` symlink alone. |
+| `-q, --quiet` | Only report problems. |
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Success, including "already complete, nothing to do" |
+| 1 | Usage or preflight error |
+| 2 | `reposync` failed |
+| 3 | `createrepo_c` failed |
+| 4 | Filesystem error, including lock contention |
+| 5 | Snapshot exists in `failed`/`in_progress` state; needs `--retry` or `--force` |
+
+## Snapshot states
+
+Every snapshot carries `.meta/status`, and the script dispatches on it before doing any
+work. This is what makes the command safe to re-run from cron, a retry loop, or by hand.
+
+| `.meta/status` | Re-running that ID does |
+|---|---|
+| *(absent)* | Normal run: create, seed, sync. |
+| `complete` | Prints when it was built and its package count, exits **0**. Nothing is touched. |
+| `failed` | Prints the failure report below, exits **5**. `--retry` resumes; `--force` rebuilds. |
+| `in_progress` | A previous run was killed (the lock is taken before this check, so nothing live owns it). Same report, flagged as interrupted. |
+
+A failed run reports enough to act on without opening anything:
+
+```
+Snapshot sdr-sle-15-sp6-module-basesystem/2026-11-20.1 FAILED.
+  when:  2026-11-20T16:57:37-08:00
+  stage: reposync    exit: 1
+  seed:  2026-11-20.0
+  log:   …/2026-11-20.1/.meta/reposync.log
+  tail:
+           Curl error (28): Timeout was reached for https://…/repodata/repomd.xml
+
+How to proceed:
+  fix the error above, then resume:  reposync-snapshot --retry -s 2026-11-20.1 <repoid>
+                                     (packages already downloaded here are kept)
+  discard and rebuild this ID:       reposync-snapshot --force -s 2026-11-20.1 <repoid>
+  abandon it and take a new ID:      reposync-snapshot <repoid>
+```
+
+`latest` only ever moves on success, so a failed run never affects consumers.
+
+## Consuming a snapshot
+
+Point a `.repo` file at the snapshot directory. `latest` is a stable path that never
+needs editing:
+
+```ini
+[sdr-basesystem]
+name=SDR SLE 15 SP6 basesystem (snapshot)
+baseurl=file:///home/hamr/src/reposync-sdr/snapshots/sdr-sle-15-sp6-module-basesystem/latest
+gpgcheck=1
+enabled=1
+```
+
+To pin a build, swap `latest` for a specific ID. Nothing ever rewrites a completed
+snapshot, so a pin stays reproducible.
+
+## What's inside a snapshot
+
+```
+2026-11-20.0/
+  …/*.rpm                    # upstream's own layout; downloaded or hardlinked
+  repodata/                  # generated by createrepo_c — this is what dnf reads
+  .meta/
+    status                   # complete | failed | in_progress
+    run.env                  # argv, seed, timings, exit codes, package count, versions
+    reposync.log
+    createrepo.log
+    upstream-repodata/       # upstream's repomd.xml and signatures, archived
+```
+
+### Why metadata is regenerated
+
+`--newest-only` downloads only current package versions, which makes upstream's
+`repodata/` inconsistent with what is actually on disk — it references NEVRAs that were
+never fetched. So the script archives upstream's metadata to `.meta/upstream-repodata/`
+for provenance, then runs `createrepo_c` to build a `repodata/` that matches the package
+set exactly.
+
+The tradeoff: **regenerated metadata is unsigned.** Upstream's signed `repomd.xml` and
+`.asc` are preserved in `.meta/` for auditing, but they are not what dnf validates
+against at install time. Package-level `gpgcheck` is unaffected — the RPMs themselves
+carry their original signatures.
+
+`run.env` is an append-only journal, so keys like `stage=` appear more than once and the
+last value wins. That is deliberate: it is what lets a `kill -9`'d run still report the
+stage it died in.
+
+## How the deduplication works
+
+A run hardlink-seeds the new snapshot from the most recent **complete** one, then points
+`reposync` straight at it:
+
+```sh
+# every top-level entry of the seed except repodata/, which gets regenerated;
+# the glob skips .meta/ for free, so logs are never shared between snapshots
+for entry in 2026-11-19.0/*; do
+    [[ ${entry##*/} == repodata ]] && continue
+    cp -al "$entry" 2026-11-20.0/
+done
+
+dnf … reposync --delete --newest-only --download-metadata --norepopath \
+    --download-path=snapshots/<repoid>/2026-11-20.0
+```
+
+Whatever directory structure upstream uses is preserved as-is.
+
+`--delete` removes the seeded packages upstream no longer offers; the older snapshot
+keeps its own link to them, so pruning or deleting any snapshot is always safe.
+`--norepopath` is required — without it `reposync` would nest the tree one level deeper
+under a second `<repoid>/`.
+
+Pruning (`--keep N`) only counts and removes **complete** snapshots. Failed ones are
+reported but never deleted automatically; they are evidence. Note that pruning to zero
+complete snapshots means the next run has nothing to seed from and re-downloads the repo
+in full, so keep at least one.
+
+## Cron
+
+```cron
+17 3 * * * /home/hamr/src/reposync-sdr/reposync-snapshot --quiet --keep 14 \
+             sdr-sle-15-sp6-module-basesystem
+```
+
+`--quiet` prints only problems, so cron mails you only when something needs attention.
+
+## Locking
+
+Each repo has its own lock at `snapshots/<repoid>/.lock`, so **different repos can sync
+concurrently** from separate invocations — their snapshot trees, sequence numbers and
+`latest` symlinks are all disjoint. A second run of the *same* repo exits immediately
+with code 4 rather than interleaving:
+
+```
+reposync-snapshot: another reposync-snapshot is already syncing sdr-… (lock: …/.lock)
+```
+
+The lock is `flock(2)` on a held file descriptor, so the kernel releases it when the
+last holder exits — there is no stale lock to clean up, and the `.lock` file itself is
+empty and permanent. Two consequences worth knowing:
+
+- The lock is acquired *before* the status check. That is what lets the script tell
+  "a run is happening right now" (lock held → exit 4) from "a run died here"
+  (lock free, `status=in_progress` → interrupted report). Reversing the order would
+  make those indistinguishable.
+- `dnf` and `createrepo_c` inherit the descriptor, so if you `kill -9` the script, the
+  lock stays held until the orphaned child also exits. This is deliberate: that orphan
+  is still writing into the snapshot directory. Wait for it, or kill it too.
+
+Parallel runs still share `$ROOT/dnf/createrepo-cache` and dnf's `cachedir`. dnf does
+its own cache locking, and `createrepo_c` cache entries are keyed per package, so
+conflicts are unlikely — but this has not been verified under real load. If you sync
+many repos in parallel and see cache errors, give each repo its own `--root`.
+
+## Known limitations
+
+- **One repository per invocation.** Multi-repo support is planned; the layout is
+  designed so it is a loop rather than a migration. `--norepopath` forbids multiple
+  `--repoid` flags in one `dnf` call anyway.
+- **Same-day numbering can restart at 0** if every snapshot for that date has been
+  pruned. Sequence numbers are `max+1` over what exists on disk.
+- **Hardlink safety depends on writers using rename, not in-place rewrite.** If
+  `reposync` ever rewrote an existing same-named package through its existing inode, it
+  would mutate the seed snapshot too. `createrepo_c` is known-safe (it builds a temp
+  `.repodata/` and renames), and the script removes `repodata/` outright before
+  regenerating. The `reposync` case has **not yet been confirmed on real dnf** — worth
+  verifying before trusting this in production:
+
+  ```sh
+  stat -c %i snapshots/<repoid>/latest/Packages/some.rpm   # note the inode
+  # corrupt the local copy, re-run, then compare inodes
+  ```
+
+  If the inode is reused, add a pre-sync pass that unlinks files failing verification.
+- **`--delete` behaviour on `.meta/` is likewise unconfirmed.** It is documented as
+  deleting local *packages* no longer present upstream, and `.meta/` now lives inside
+  the download path. Confirm on a first real run that `.meta/` survives.
+
+## Development
+
+```sh
+tests/smoke.sh            # 96 assertions against mocked dnf / createrepo_c / flock
+KEEP_LAB=1 tests/smoke.sh # leave the scratch tree behind to poke at
+```
+
+The mocks mean the suite runs anywhere with GNU coreutils, including macOS, in a
+second or so. It covers sequencing, seeding and hardlink dedup, `--delete` isolation
+between snapshots, idempotency, the failure/retry/interrupted paths, `--force`,
+pruning, `--snapshot-root`, per-repo locking, repo id uniqueness and argument
+validation.
+
+It does **not** cover anything that needs a real dnf — the three items under Known
+limitations above, plus the mock `flock` being a no-op (real `flock` semantics were
+verified separately with an `fcntl`-based shim). Treat a green suite as "the control
+flow is intact", not "it works against a real repository".
+
+Written in bash deliberately — the work is process orchestration, path arithmetic and
+status files. The CLI, the `.meta/status` semantics and the on-disk layout are the
+contract; a future Python port should preserve all three. Reasons to port: JSON
+manifests instead of `key=value`, parallel repo syncs with aggregated status, retention
+by age as well as count, or diffing two snapshots' package sets.
