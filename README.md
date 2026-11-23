@@ -336,14 +336,15 @@ many repos in parallel and see cache errors, give each repo its own `--root`.
   ```
 
   If the inode is reused, add a pre-sync pass that unlinks files failing verification.
-- **`--delete` behaviour on `.meta/` is likewise unconfirmed.** It is documented as
-  deleting local *packages* no longer present upstream, and `.meta/` now lives inside
-  the download path. Confirm on a first real run that `.meta/` survives.
+
+Two behaviours that were previously listed here have since been confirmed: `--norepopath`
+does suppress the nested `<repoid>/` level, and `reposync --delete` removes only
+packages, so `.meta/` survives inside the download path.
 
 ## Development
 
 ```sh
-tests/smoke.sh            # 96 assertions against mocked dnf / createrepo_c / flock
+tests/smoke.sh            # 98 assertions against mocked dnf / createrepo_c / flock
 KEEP_LAB=1 tests/smoke.sh # leave the scratch tree behind to poke at
 ```
 
@@ -353,7 +354,7 @@ between snapshots, idempotency, the failure/retry/interrupted paths, `--force`,
 pruning, `--snapshot-root`, per-repo locking, repo id uniqueness and argument
 validation.
 
-It does **not** cover anything that needs a real dnf — the three items under Known
+It does **not** cover anything that needs a real dnf — the inode question under Known
 limitations above, plus the mock `flock` being a no-op (real `flock` semantics were
 verified separately with an `fcntl`-based shim). Treat a green suite as "the control
 flow is intact", not "it works against a real repository".
@@ -361,5 +362,6 @@ flow is intact", not "it works against a real repository".
 Written in bash deliberately — the work is process orchestration, path arithmetic and
 status files. The CLI, the `.meta/status` semantics and the on-disk layout are the
 contract; a future Python port should preserve all three. Reasons to port: JSON
-manifests instead of `key=value`, parallel repo syncs with aggregated status, retention
-by age as well as count, or diffing two snapshots' package sets.
+manifests instead of `key=value`, parallel repo syncs with aggregated status, or
+retention by age as well as count. (Diffing two snapshots' package sets was on this
+list; `.meta/rpms.list` made it a `diff`.)
