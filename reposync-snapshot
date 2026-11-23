@@ -197,7 +197,8 @@ newest_complete() {
 }
 
 count_rpms() {
-    find "$1" -path "$1/.meta" -prune -o -type f -name '*.rpm' -print 2>/dev/null | wc -l
+    find "$1" -xdev -path "$1/.meta" -prune -o -type f -name '*.rpm' -print 2>/dev/null |
+        wc -l
 }
 
 # write_rpm_list DIR -- DIR/.meta/rpms.list: every .rpm, snapshot-relative, one per
@@ -207,7 +208,7 @@ count_rpms() {
 # cleanly even when produced on differently configured hosts.
 write_rpm_list() {
     local dir=$1
-    ( cd -- "$dir" && find . -path ./.meta -prune -o -type f -name '*.rpm' -print ) \
+    ( cd -- "$dir" && find . -xdev -path ./.meta -prune -o -type f -name '*.rpm' -print ) \
         2>/dev/null | sed 's|^\./||' | LC_ALL=C sort >"$dir/.meta/rpms.list"
 }
 
@@ -215,6 +216,10 @@ write_rpm_list() {
 # The script owns what it creates and nothing else.  setgid on the directories is what
 # makes that sufficient: dnf's downloads and createrepo_c's repodata/ inherit the group
 # from their parent without anyone having to chase them afterwards.
+#
+# Every find here is -xdev.  A snapshot is a plain tree of hardlinks and downloads on
+# one filesystem, so anything mounted inside it is not ours: not to walk, not to
+# inspect, and certainly not to refuse a sync over.
 
 # ensure_owned DIR -- create DIR group-owned by GROUP and setgid, so everything created
 # inside inherits the group.  A DIR that already exists is left completely alone --
@@ -233,13 +238,16 @@ ownership_help() {
 
 To bring the tree into group '$GROUP' (as root, or as its current owner):
 
-    chgrp -R $GROUP $1
-    chmod -R g+w $1
-    find $1 -type d -exec chmod g+s {} +
+    find $1 -xdev -exec chgrp $GROUP {} +
+    find $1 -xdev -exec chmod g+w {} +
+    find $1 -xdev -type d -exec chmod g+s {} +
 
 Hardlinked packages share inodes between snapshots, so one recursive pass updates
 every snapshot at once.  That is why this is left for you to run deliberately,
 rather than done piecemeal during a sync.
+
+-xdev matches what this script checks: anything mounted inside the tree is not
+part of the snapshot and is left alone.
 EOF
 }
 
@@ -257,14 +265,15 @@ check_ownership() {
     local -a depth=()
     [[ -n ${3:-} ]] && depth=(-maxdepth "$3")
 
-    bad=$(find "$dir" "${depth[@]}" \! -group "$GROUP" -print -quit 2>/dev/null) || true
+    bad=$(find "$dir" -xdev "${depth[@]}" \! -group "$GROUP" -print -quit 2>/dev/null) ||
+        true
     if [[ -n $bad ]]; then
         warn "$what is not in group '$GROUP': $bad"
         ownership_help "$dir"
         exit $EX_FS
     fi
 
-    bad=$(find "$dir" "${depth[@]}" \! -perm -g+w -print -quit 2>/dev/null) || true
+    bad=$(find "$dir" -xdev "${depth[@]}" \! -perm -g+w -print -quit 2>/dev/null) || true
     if [[ -n $bad ]]; then
         warn "$what is not group-writable: $bad"
         ownership_help "$dir"
@@ -280,7 +289,7 @@ check_ownership() {
 # Rather than reimplement the kernel's rule, try it: link one real file and see.
 check_hardlinkable() {
     local dir=$1 probe victim
-    victim=$(find "$dir" -type f -print -quit 2>/dev/null) || true
+    victim=$(find "$dir" -xdev -type f -print -quit 2>/dev/null) || true
     [[ -n $victim ]] || return 0           # nothing to link; nothing to prove
 
     probe=$REPODIR/.linkprobe.$$

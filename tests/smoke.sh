@@ -411,7 +411,7 @@ else
   out=$(run "$REPO" 2>&1); rc=$?
   check "exit 4" 4 "$rc"
   grepped "names the offending seed" "seed snapshot $seed is not in group" "$out"
-  grepped "prints the chgrp remediation" "chgrp -R $GROUP $S" "$out"
+  grepped "prints the chgrp remediation" "find $S.* -xdev -exec chgrp $GROUP" "$out"
   grepped "explains why it will not do it itself" 'share inodes between snapshots' "$out"
   check "no snapshot was created" "$before_dirs" "$(ls -d "$S"/*.* | wc -l | tr -d ' ')"
   check "seed group left as we set it" "$GROUP2" \

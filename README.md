@@ -290,13 +290,16 @@ reposync-snapshot: seed snapshot 2026-11-20.1 is not in group 'csgdev': …/Pack
 
 To bring the tree into group 'csgdev' (as root, or as its current owner):
 
-    chgrp -R csgdev /srv/mirror/snapshots/sdr-sle-15-sp6-module-basesystem/2026-11-20.1
-    chmod -R g+w /srv/mirror/snapshots/sdr-sle-15-sp6-module-basesystem/2026-11-20.1
-    find /srv/mirror/snapshots/… -type d -exec chmod g+s {} +
+    find …/2026-11-20.1 -xdev -exec chgrp csgdev {} +
+    find …/2026-11-20.1 -xdev -exec chmod g+w {} +
+    find …/2026-11-20.1 -xdev -type d -exec chmod g+s {} +
 
 Hardlinked packages share inodes between snapshots, so one recursive pass updates
 every snapshot at once.  That is why this is left for you to run deliberately,
 rather than done piecemeal during a sync.
+
+-xdev matches what this script checks: anything mounted inside the tree is not
+part of the snapshot and is left alone.
 ```
 
 That recursive pass is the *right* fix precisely because of the shared inodes — it
@@ -311,6 +314,11 @@ Three checks, all exiting `4` and changing nothing:
 | group exists, and you are in it | preflight, before any work |
 | `snapshots/<repoid>/` is group-owned and writable | if it already exists |
 | the seed is uniformly group-owned and writable | before the snapshot is created |
+
+Every one of those walks is `-xdev`. A snapshot is a plain tree of hardlinks and
+downloads on a single filesystem, so anything mounted inside it is not part of the
+snapshot — not to walk, not to inspect, and not to refuse a sync over. The same goes
+for `count_rpms` and `.meta/rpms.list`.
 
 The seed also gets a **hardlink probe**: most distributions set
 `fs.protected_hardlinks=1`, which forbids linking to a file you neither own nor hold
