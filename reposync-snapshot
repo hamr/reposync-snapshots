@@ -18,6 +18,21 @@ ORIG_ARGV=("$@")
 #-- exit codes ----------------------------------------------------------------
 readonly EX_USAGE=1 EX_REPOSYNC=2 EX_CREATEREPO=3 EX_FS=4 EX_STATE=5
 
+#-- ownership defaults --------------------------------------------------------
+# Snapshots are managed by a team, not one account, so everything this script creates
+# is group-owned by GROUP and group-writable -- otherwise no one but whoever ran the
+# first sync could take the next snapshot, prune, or move 'latest'.
+#
+# Files that already exist are never modified.  Seeded packages are hardlinks sharing
+# an inode with the previous snapshot, so chgrp'ing one rewrites an older snapshot
+# that is supposed to be immutable.  A mismatch is reported with the commands to fix
+# it instead (see ownership_help).
+#
+# Overridable from the environment so the test suite can run as whatever group the
+# host actually provides.
+: "${GROUP:=csgdev}"
+: "${UMASK:=0002}"
+
 #-- options -------------------------------------------------------------------
 ROOT=
 SNAPROOT=
@@ -67,6 +82,12 @@ Options:
       --no-latest     do not move the 'latest' symlink
   -q, --quiet         only report problems
   -h, --help          this message
+
+Ownership:
+  Everything created is group-owned by '$GROUP' and group-writable (umask $UMASK),
+  set by the GROUP and UMASK constants at the top of this script.  Existing files
+  are never modified: if the tree is in the wrong group, the run stops and prints
+  the commands to fix it.
 
 Exit status:
   0  success, including "already complete, nothing to do"
@@ -188,6 +209,90 @@ write_rpm_list() {
     local dir=$1
     ( cd -- "$dir" && find . -path ./.meta -prune -o -type f -name '*.rpm' -print ) \
         2>/dev/null | sed 's|^\./||' | LC_ALL=C sort >"$dir/.meta/rpms.list"
+}
+
+#-- ownership -----------------------------------------------------------------
+# The script owns what it creates and nothing else.  setgid on the directories is what
+# makes that sufficient: dnf's downloads and createrepo_c's repodata/ inherit the group
+# from their parent without anyone having to chase them afterwards.
+
+# ensure_owned DIR -- create DIR group-owned by GROUP and setgid, so everything created
+# inside inherits the group.  A DIR that already exists is left completely alone --
+# reporting that is check_ownership's job, not ours.
+ensure_owned() {
+    local d=$1
+    [[ -d $d ]] && return 0
+    mkdir -p -- "$d"       || die $EX_FS "cannot create $d"
+    chgrp -- "$GROUP" "$d" || die $EX_FS "cannot set group $GROUP on $d"
+    chmod g+ws -- "$d"     || die $EX_FS "cannot set group-write and setgid on $d"
+}
+
+# ownership_help TARGET -- how to bring an existing tree into GROUP, on stderr.
+ownership_help() {
+    cat >&2 <<EOF
+
+To bring the tree into group '$GROUP' (as root, or as its current owner):
+
+    chgrp -R $GROUP $1
+    chmod -R g+w $1
+    find $1 -type d -exec chmod g+s {} +
+
+Hardlinked packages share inodes between snapshots, so one recursive pass updates
+every snapshot at once.  That is why this is left for you to run deliberately,
+rather than done piecemeal during a sync.
+EOF
+}
+
+# check_ownership DIR WHAT [DEPTH] -- refuse to continue if DIR is not owned by GROUP
+# and group-writable.  DEPTH 0 checks only the directory node itself; omit it to check
+# everything underneath.
+#
+# -quit stops at the first *offender*, which makes a broken tree cheap to reject but
+# does nothing for a correct one -- proving a tree is uniform means statting all of it.
+# So the recursive form is used only on a seed, whose every file is about to become a
+# hardlink in the new snapshot and therefore has to be right.  $REPODIR is checked at
+# depth 0, where all that matters is whether we can create and prune inside it.
+check_ownership() {
+    local dir=$1 what=$2 bad
+    local -a depth=()
+    [[ -n ${3:-} ]] && depth=(-maxdepth "$3")
+
+    bad=$(find "$dir" "${depth[@]}" \! -group "$GROUP" -print -quit 2>/dev/null) || true
+    if [[ -n $bad ]]; then
+        warn "$what is not in group '$GROUP': $bad"
+        ownership_help "$dir"
+        exit $EX_FS
+    fi
+
+    bad=$(find "$dir" "${depth[@]}" \! -perm -g+w -print -quit 2>/dev/null) || true
+    if [[ -n $bad ]]; then
+        warn "$what is not group-writable: $bad"
+        ownership_help "$dir"
+        exit $EX_FS
+    fi
+}
+
+# check_hardlinkable DIR -- refuse to continue if we could not hardlink DIR's contents.
+#
+# Most distributions set fs.protected_hardlinks=1, which forbids linking to a file you
+# neither own nor hold read+write on.  Seeding from a snapshot another operator created
+# therefore dies partway through cp -al, with a partial snapshot already on disk.
+# Rather than reimplement the kernel's rule, try it: link one real file and see.
+check_hardlinkable() {
+    local dir=$1 probe victim
+    victim=$(find "$dir" -type f -print -quit 2>/dev/null) || true
+    [[ -n $victim ]] || return 0           # nothing to link; nothing to prove
+
+    probe=$REPODIR/.linkprobe.$$
+    rm -f -- "$probe"
+    if ! ln -- "$victim" "$probe" 2>/dev/null; then
+        rm -f -- "$probe"
+        warn "cannot hardlink from $dir (tried: $victim)"
+        warn "seeding would fail partway through, leaving an incomplete snapshot"
+        ownership_help "$dir"
+        exit $EX_FS
+    fi
+    rm -f -- "$probe"
 }
 
 #-- repo id uniqueness --------------------------------------------------------
@@ -351,6 +456,10 @@ REPOID=$1; shift
 
 #-- preflight -----------------------------------------------------------------
 
+# Set before anything is created, so the lock file, every .meta file, and everything
+# dnf and createrepo_c write inherit it without further effort.
+umask "$UMASK"
+
 if [[ -z $ROOT ]]; then
     ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 else
@@ -361,9 +470,16 @@ fi
 [[ -f $CONF ]]            || die $EX_USAGE "dnf config not found: $CONF"
 [[ -d $ROOT/dnf/repos.d ]]|| die $EX_USAGE "repo directory not found: $ROOT/dnf/repos.d"
 
-for cmd in dnf createrepo_c flock awk; do
+for cmd in dnf createrepo_c flock awk getent; do
     command -v "$cmd" >/dev/null || die $EX_USAGE "required command not found: $cmd"
 done
+
+# A non-root user cannot chgrp to a group they are not in.  Catch that here rather
+# than after a multi-gigabyte download.
+getent group "$GROUP" >/dev/null || die $EX_USAGE "group does not exist here: $GROUP"
+if (( EUID != 0 )) && [[ " $(id -nG) " != *" $GROUP "* ]]; then
+    die $EX_USAGE "$(id -un) is not a member of group $GROUP"
+fi
 
 check_unique_repoids "$ROOT/dnf/repos.d"
 
@@ -377,8 +493,14 @@ REPODIR=$SNAPROOT/$REPOID
 CACHEDIR=$ROOT/dnf/createrepo-cache
 LOCKFILE=$REPODIR/.lock           # per repo: different repos may sync in parallel
 
+# An existing $REPODIR is only checked at depth 0: what matters here is whether the
+# group can create and prune inside it.  Its snapshots are checked individually, and
+# only when one is about to be used as a seed.
+[[ -d $REPODIR ]] && check_ownership "$REPODIR" "repo directory $REPOID" 0
+
 if (( ! DRY_RUN )); then
-    mkdir -p -- "$REPODIR" "$CACHEDIR" || die $EX_FS "cannot create $REPODIR"
+    ensure_owned "$REPODIR"
+    ensure_owned "$CACHEDIR"
 fi
 
 #-- lock ----------------------------------------------------------------------
@@ -455,6 +577,14 @@ else
     SEED_ID=$(newest_complete)
 fi
 
+# Vet the seed before anything is created, so a refusal leaves no half-built snapshot
+# behind.  Skipped when resuming: --retry re-enters a snapshot that was already seeded,
+# and re-checking the seed would reject a recovery the tree no longer depends on.
+if (( ! RESUMING )) && [[ -n $SEED_ID ]]; then
+    check_ownership "$REPODIR/$SEED_ID" "seed snapshot $SEED_ID"
+    (( DRY_RUN )) || check_hardlinkable "$REPODIR/$SEED_ID"
+fi
+
 #-- compose the dnf command ---------------------------------------------------
 
 DNF=(dnf -c "$CONF" reposync
@@ -474,6 +604,8 @@ if (( DRY_RUN )); then
     printf 'repo:     %s\n' "$REPOID"
     printf 'snapshot: %s  (currently: %s)\n' "$SNAP" "$state"
     printf 'seed:     %s\n' "${SEED_ID:-none (full download)}"
+    printf 'group:    %s\n' "$GROUP"
+    printf 'umask:    %s\n' "$UMASK"
     printf 'keep:     %s\n' "$( (( KEEP )) && printf '%s' "$KEEP" || printf 'all' )"
     printf 'reposync:    '; printf '%q ' "${DNF[@]}"; printf '\n'
     if (( DO_CREATEREPO )); then
@@ -495,7 +627,8 @@ if (( DO_FORCE )); then
     rm -rf -- "$SNAP"
 fi
 
-mkdir -p -- "$SNAP/.meta" || die $EX_FS "cannot create $SNAP/.meta"
+ensure_owned "$SNAP"
+ensure_owned "$SNAP/.meta"
 trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -508,6 +641,8 @@ env_put argv "$PROG ${ORIG_ARGV[*]}"
 env_put started "$(now_iso)"
 env_put seed "${SEED_ID:-}"
 env_put arches "${ARCHES[*]}"
+env_put group "$GROUP"
+env_put umask "$UMASK"
 
 #-- seed ----------------------------------------------------------------------
 # Hardlink every top-level entry of the seed except repodata/, which we regenerate.

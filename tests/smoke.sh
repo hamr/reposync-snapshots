@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Smoke test for reposync-snapshot, using mocked dnf / createrepo_c / flock.
+# Smoke test for reposync-snapshot, using mocked dnf / createrepo_c / flock / getent.
 #
 #   tests/smoke.sh                  # test ../reposync-snapshot
 #   SCRIPT=/path/to/it tests/smoke.sh
@@ -9,14 +9,20 @@
 # Needs GNU coreutils (stat -c, du -sb).  Covers everything that does not require a
 # real dnf: sequencing, seeding and hardlink dedup, --delete isolation between
 # snapshots, idempotency, the failure/retry/interrupted paths, --force, pruning,
-# --snapshot-root, per-repo locking, repo id uniqueness and argument validation.
+# --snapshot-root, per-repo locking, group ownership, repo id uniqueness and argument
+# validation.
 #
-# NOT covered -- these need a real dnf on Linux, see README "Known limitations":
+# NOT covered -- needs a real dnf on Linux, see README "Known limitations":
 #   * whether reposync rewrites a same-named package through its existing inode
-#   * whether --delete touches .meta/ inside the download path
-#   * that --norepopath truly suppresses the nested <repoid>/ level
 # The mock flock is a no-op, so lock contention here only checks the error path;
 # real flock semantics were verified separately with an fcntl-based shim.
+# check_hardlinkable's refusal path is likewise unexercised: tripping
+# fs.protected_hardlinks needs a seed owned by another user, which an unprivileged
+# test cannot stage.  Only its success path runs here.
+#
+# GROUP is forced to one the test user is actually in, so the ownership checks can run
+# unprivileged on any host.  $GROUP2, when the user belongs to a second group, is used
+# to stage a mismatched seed.
 
 set -uo pipefail
 
@@ -29,6 +35,16 @@ BIN=$LAB/bin
 ROOT=$LAB/root
 REPO=sdr-sle-15-sp6-module-basesystem
 PASS=0; FAIL=0
+
+# The script's default group almost certainly does not exist here.
+export GROUP=${GROUP:-$(id -gn)}
+GROUP2=$(for g in $(id -nG); do [[ $g != "$GROUP" ]] && { echo "$g"; break; }; done)
+
+# Match the script's own umask, so snapshot fixtures this file builds by hand (the
+# crashed run in section 8) look like ones a real run left behind.  Without this they
+# are 0755/0644, and the first sync that tries to seed from one is refused -- which is
+# correct behaviour, but it would be testing the fixture rather than the script.
+umask 0002
 
 mkdir -p "$BIN" "$ROOT/dnf/repos.d" "$ROOT/dnf/vars"
 cat >"$ROOT/dnf/dnf.conf" <<EOF
@@ -91,6 +107,16 @@ if (( meta )); then
   : >"$dl/repodata/primary.xml.gz"
 fi
 exit 0
+EOF
+
+cat >"$BIN/getent" <<'EOF'
+#!/usr/bin/env bash
+# Only 'group NAME' is ever asked for.  Answering from id -nG keeps this mock from
+# disagreeing with the membership check the script makes right after it, and means
+# it needs no knowledge of the host's group database (macOS has no getent at all).
+[[ $1 == group ]] || exit 2
+for g in $(id -nG); do [[ $g == "$2" ]] && { printf '%s:x:0:\n' "$2"; exit 0; }; done
+exit 2
 EOF
 
 cat >"$BIN/createrepo_c" <<'EOF'
@@ -164,6 +190,17 @@ check "rpm list is sorted and snapshot-relative" \
 Packages/foo-1.0-1.x86_64.rpm" "$(cat "$S/$TODAY.0/.meta/rpms.list")"
 check "latest -> .0" "$TODAY.0" "$(readlink "$S/latest")"
 check "upstream revision captured" 1700000000 "$(ev "$TODAY.0" upstream_revision)"
+check "group recorded" "$GROUP" "$(ev "$TODAY.0" group)"
+echo "  (ownership: setgid dirs, group-writable files)"
+check "snapshot dir is setgid in GROUP" "$GROUP 2775" \
+  "$(stat -c '%G %a' "$S/$TODAY.0")"
+check "repo dir is setgid in GROUP" "$GROUP 2775" "$(stat -c '%G %a' "$S")"
+check ".meta is setgid in GROUP" "$GROUP 2775" "$(stat -c '%G %a' "$S/$TODAY.0/.meta")"
+check "downloaded rpm is group-writable" "$GROUP 664" \
+  "$(stat -c '%G %a' "$S/$TODAY.0/Packages/foo-1.0-1.x86_64.rpm")"
+check "run.env is group-writable" "$GROUP 664" \
+  "$(stat -c '%G %a' "$S/$TODAY.0/.meta/run.env")"
+check "lock file is group-writable" "$GROUP 664" "$(stat -c '%G %a' "$S/.lock")"
 
 #--- 3. idempotency -----------------------------------------------------------
 echo; echo "3. re-running a complete snapshot"
@@ -352,6 +389,44 @@ out=$(run --dry-run "$REPO" 2>&1); rc=$?
 check "exit 0" 0 "$rc"
 grepped "warns about empty repos.d" 'no \*\.repo files' "$out"
 mv "$LAB/sdr.repo.bak" "$ROOT/dnf/repos.d/sdr.repo"
+
+#--- 15. ownership refusals ---------------------------------------------------
+echo; echo "15. ownership"
+out=$(run --dry-run "$REPO"); grepped "dry run reports group" "group: *$GROUP" "$out"
+grepped "dry run reports umask" 'umask: *0002' "$out"
+
+echo "  (a group that does not exist is refused up front)"
+out=$(GROUP=definitely-no-such-group run "$REPO" 2>&1); rc=$?
+check "exit 1" 1 "$rc"
+grepped "names the missing group" 'group does not exist here' "$out"
+
+echo "  (a seed in the wrong group stops the run and changes nothing)"
+if [[ -z $GROUP2 ]]; then
+  echo "  SKIP  no second group for $(id -un); mismatch path not exercised"
+else
+  seed=$(readlink "$S/latest")
+  before_inode=$(stat -c %i "$S/$seed/Packages/foo-1.0-1.x86_64.rpm")
+  before_dirs=$(ls -d "$S"/*.* | wc -l | tr -d ' ')
+  chgrp -R "$GROUP2" "$S/$seed"
+  out=$(run "$REPO" 2>&1); rc=$?
+  check "exit 4" 4 "$rc"
+  grepped "names the offending seed" "seed snapshot $seed is not in group" "$out"
+  grepped "prints the chgrp remediation" "chgrp -R $GROUP $S" "$out"
+  grepped "explains why it will not do it itself" 'share inodes between snapshots' "$out"
+  check "no snapshot was created" "$before_dirs" "$(ls -d "$S"/*.* | wc -l | tr -d ' ')"
+  check "seed group left as we set it" "$GROUP2" \
+    "$(stat -c %G "$S/$seed/Packages/foo-1.0-1.x86_64.rpm")"
+  check "seed inode untouched" "$before_inode" \
+    "$(stat -c %i "$S/$seed/Packages/foo-1.0-1.x86_64.rpm")"
+
+  echo "  (--no-seed sidesteps it; the bad snapshot is never read)"
+  out=$(run --no-seed -q "$REPO" 2>&1); rc=$?
+  check "exit 0" 0 "$rc"
+  check "new snapshot is in GROUP" "$GROUP" "$(stat -c %G "$S/latest/")"
+  check "and did not adopt the bad seed" "" "$(ev "$(readlink "$S/latest")" seed)"
+
+  chgrp -R "$GROUP" "$S/$seed"
+fi
 
 echo
 printf '%s\n' "----------------------------------------"
