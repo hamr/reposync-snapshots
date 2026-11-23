@@ -217,6 +217,7 @@ snapshot, so a pin stays reproducible.
   .meta/
     status                   # complete | failed | in_progress
     run.env                  # argv, seed, timings, exit codes, package count, versions
+    rpms.list                # every .rpm, snapshot-relative, one per line, sorted
     reposync.log
     createrepo.log
     upstream-repodata/       # upstream's repomd.xml and signatures, archived
@@ -238,6 +239,16 @@ carry their original signatures.
 `run.env` is an append-only journal, so keys like `stage=` appear more than once and the
 last value wins. That is deliberate: it is what lets a `kill -9`'d run still report the
 stage it died in.
+
+`rpms.list` is written at finalize, so it exists only on `complete` snapshots and always
+matches the package set the run actually produced. Sorting is `LC_ALL=C`, which makes the
+ordering byte-based rather than locale-dependent, so two snapshots can be compared
+directly without normalising anything first:
+
+```sh
+diff snapshots/$repo/2026-11-20.0/.meta/rpms.list \
+     snapshots/$repo/2026-11-21.0/.meta/rpms.list
+```
 
 ## How the deduplication works
 

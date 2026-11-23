@@ -158,6 +158,10 @@ checkf "reposync log"         "$S/$TODAY.0/.meta/reposync.log"
 checkf "createrepo log"       "$S/$TODAY.0/.meta/createrepo.log"
 checkno "no nested repoid"    "$S/$TODAY.0/$REPO"
 check "rpm count recorded" 2 "$(ev "$TODAY.0" rpms)"
+checkf "rpm list written"     "$S/$TODAY.0/.meta/rpms.list"
+check "rpm list is sorted and snapshot-relative" \
+  "Packages/bar-2.0-1.noarch.rpm
+Packages/foo-1.0-1.x86_64.rpm" "$(cat "$S/$TODAY.0/.meta/rpms.list")"
 check "latest -> .0" "$TODAY.0" "$(readlink "$S/latest")"
 check "upstream revision captured" 1700000000 "$(ev "$TODAY.0" upstream_revision)"
 

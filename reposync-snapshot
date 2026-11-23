@@ -179,6 +179,17 @@ count_rpms() {
     find "$1" -path "$1/.meta" -prune -o -type f -name '*.rpm' -print 2>/dev/null | wc -l
 }
 
+# write_rpm_list DIR -- DIR/.meta/rpms.list: every .rpm, snapshot-relative, one per
+# line.  find runs from inside DIR so the paths come out relative without having to
+# strip a prefix that might contain regex metacharacters.  LC_ALL=C makes the order
+# depend on bytes rather than the caller's locale, so two snapshots' lists diff
+# cleanly even when produced on differently configured hosts.
+write_rpm_list() {
+    local dir=$1
+    ( cd -- "$dir" && find . -path ./.meta -prune -o -type f -name '*.rpm' -print ) \
+        2>/dev/null | sed 's|^\./||' | LC_ALL=C sort >"$dir/.meta/rpms.list"
+}
+
 #-- repo id uniqueness --------------------------------------------------------
 # dnf reads only *.repo from reposdir.  If two files define the same [id], dnf resolves
 # the conflict silently and which baseurl you actually mirrored becomes a guess -- so
@@ -564,7 +575,8 @@ fi
 #-- record and publish --------------------------------------------------------
 
 set_stage finalize
-env_put rpms "$(count_rpms "$SNAP")"
+write_rpm_list "$SNAP"
+env_put rpms "$(wc -l <"$SNAP/.meta/rpms.list")"
 env_put bytes "$(du -sb -- "$SNAP" | cut -f1)"
 env_put dnf_version "$(dnf --version 2>/dev/null | head -n 1)"
 env_put createrepo_version "$(createrepo_c --version 2>&1 | head -n 1)"
