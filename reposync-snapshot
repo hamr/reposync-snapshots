@@ -45,6 +45,7 @@ KEEP=0
 DO_RETRY=0
 DO_FORCE=0
 DO_SEED=1
+DO_SEED_VERIFY=1
 DO_CREATEREPO=1
 DO_LATEST=1
 DRY_RUN=0
@@ -76,6 +77,10 @@ Options:
   -a, --arch ARCH     architecture to sync, repeatable (default: x86_64 noarch)
       --seed ID       seed from this snapshot instead of the newest complete one
       --no-seed       start from an empty directory and download everything
+      --no-seed-verify
+                      skip the check for packages republished upstream under a name
+                      the seed already has.  Those are the only ones reposync would
+                      rewrite in place, through an inode shared with the seed.
   -k, --keep N        keep the newest N complete snapshots, prune older (default: all)
   -n, --dry-run       report what would happen; change nothing
       --no-createrepo skip metadata regeneration
@@ -304,6 +309,186 @@ check_hardlinkable() {
     rm -f -- "$probe"
 }
 
+#-- seed verification ---------------------------------------------------------
+# librepo skips a package whose on-disk copy matches the checksum in current upstream
+# metadata -- lr_download_packages() logs "already downloaded (checksum matches)" and
+# never opens it.  But on a *mismatch* it does not unlink first: it falls through to
+# open_target_file(), which opens the existing path with O_CREAT|O_TRUNC|O_RDWR.  A
+# seeded package is a hardlink to the previous snapshot, so that rewrite lands on a
+# shared inode and silently changes an older snapshot still marked complete.
+#
+# Only two things make a seeded package mismatch: upstream republished it under the
+# same name, or our copy is corrupt.  The first is handled here, by unlinking our link
+# before reposync runs so it downloads into a fresh inode.  Both sides of that
+# comparison come from metadata -- the seed archived its own primary.xml, and makecache
+# gives us the current one -- so no package is ever hashed.  The second is caught after
+# the fact by check_seed_mutation.
+
+repomd_revision() {
+    sed -n 's:.*<revision>\(.*\)</revision>.*:\1:p' "$1" 2>/dev/null | head -n 1
+}
+
+# primary_in DIR -- the primary.xml(.gz) directly inside DIR, if there is one.
+primary_in() {
+    local f
+    for f in "$1"/*primary.xml*; do
+        [[ -f $f ]] && { printf '%s\n' "$f"; return 0; }
+    done
+    return 1
+}
+
+# dnf_repodata REPOID -- dnf's cached repodata/ for REPOID.  The cache directory name
+# carries a hash suffix, so it has to be globbed rather than constructed.
+dnf_repodata() {
+    local cache d
+    cache=$(awk -F= '
+        /^[[:space:]]*cachedir[[:space:]]*=/ {
+            sub(/^[[:space:]]*/, "", $2); sub(/[[:space:]]*$/, "", $2); print $2
+        }' "$CONF" | tail -n 1)
+    [[ -n $cache ]] || return 1
+    for d in "$cache/$1"-*/repodata "$cache/$1"/repodata; do
+        [[ -d $d ]] && { printf '%s\n' "$d"; return 0; }
+    done
+    return 1
+}
+
+# primary_diff SEED_PRIMARY CURRENT_PRIMARY -- locations present in both whose checksum
+# changed, one per line.  Packages whose checksum *type* changed cannot be compared and
+# are reported on stderr rather than guessed at: treating them as changed would unlink
+# the whole tree the first time upstream moved from sha256 to sha512.
+primary_diff() {
+    python3 - "$1" "$2" <<'PY'
+import gzip, sys, xml.etree.ElementTree as ET
+
+def load(path):
+    opener = gzip.open if path.endswith('.gz') else open
+    pkgs = {}
+    with opener(path, 'rb') as fh:
+        for _, el in ET.iterparse(fh, events=('end',)):
+            if el.tag.rsplit('}', 1)[-1] != 'package':
+                continue
+            loc = ctype = csum = None
+            for child in el:
+                tag = child.tag.rsplit('}', 1)[-1]
+                if tag == 'location':
+                    loc = child.get('href')
+                elif tag == 'checksum':
+                    ctype, csum = child.get('type'), (child.text or '').strip()
+            if loc and csum:
+                pkgs[loc] = (ctype, csum)
+            el.clear()
+    return pkgs
+
+seed, current = load(sys.argv[1]), load(sys.argv[2])
+incomparable = 0
+for loc, (ctype, csum) in seed.items():
+    if loc not in current:
+        continue                      # gone upstream; --delete will drop our link
+    ctype2, csum2 = current[loc]
+    if ctype != ctype2:
+        incomparable += 1
+    elif csum != csum2:
+        print(loc)
+if incomparable:
+    sys.stderr.write(
+        "%d package(s) changed checksum type upstream and were not compared\n"
+        % incomparable)
+PY
+}
+
+# verify_seed SEEDDIR -- break our link to every package upstream republished under a
+# name the seed already has.  Returns non-zero if the comparison could not be made, so
+# the caller can say so rather than imply the snapshot was verified.
+verify_seed() {
+    local seed=$1 seed_meta=$1/.meta/upstream-repodata
+    local seed_primary cur_repodata cur_primary loc n=0
+
+    command -v python3 >/dev/null ||
+        { warn "python3 not found; cannot compare metadata"; return 1; }
+    [[ -f $seed_meta/repomd.xml ]] ||
+        { warn "seed $SEED_ID archived no repomd.xml"; return 1; }
+
+    say "$PROG: refreshing metadata for $REPOID"
+    dnf -c "$CONF" makecache --repo="$REPOID" >/dev/null 2>&1 ||
+        { warn "could not refresh metadata for $REPOID"; return 1; }
+
+    cur_repodata=$(dnf_repodata "$REPOID") ||
+        { warn "no cached repodata found for $REPOID"; return 1; }
+
+    # Identical revisions mean byte-identical metadata: nothing can have been
+    # republished, so there is nothing to compare.  This is the common case.
+    if [[ -n $(repomd_revision "$seed_meta/repomd.xml") ]] &&
+       [[ $(repomd_revision "$seed_meta/repomd.xml") == \
+          $(repomd_revision "$cur_repodata/repomd.xml") ]]; then
+        say "$PROG: upstream metadata unchanged since $SEED_ID; seed is current"
+        return 0
+    fi
+
+    seed_primary=$(primary_in "$seed_meta") ||
+        { warn "seed $SEED_ID archived no primary.xml"; return 1; }
+    cur_primary=$(primary_in "$cur_repodata") ||
+        { warn "no primary.xml in $cur_repodata"; return 1; }
+
+    while read -r loc; do
+        [[ -n $loc ]] || continue
+        [[ -e $SNAP/$loc ]] || continue
+        rm -f -- "$SNAP/$loc" || die $EX_FS "cannot unlink $SNAP/$loc"
+        (( n++ ))
+    done < <(primary_diff "$seed_primary" "$cur_primary")
+
+    if (( n )); then
+        say "$PROG: $n package(s) republished upstream; unlinked so they download fresh"
+    fi
+    env_put republished "$n"
+    return 0
+}
+
+#-- seed mutation detection ----------------------------------------------------
+# Backstop for the case verify_seed cannot see: a seed file that was already corrupt
+# fails checksum against metadata that did not change, so reposync rewrites it through
+# the shared inode anyway.  Detecting that needs no hashing either -- if the inode is
+# the same afterwards but the size or mtime moved, it was written in place.
+
+# ctime is recorded alongside mtime because it moves on any write even if something
+# restored the mtime.  Both are second-granular, so a rewrite that preserves size and
+# lands within the same second is invisible here -- prevention is the guarantee, this
+# is only the net beneath it.
+record_seed_state() {
+    find "$SNAP" -xdev -type f -links +1 -exec stat -c '%i %s %Y %Z %n' {} + \
+        >"$SNAP/.meta/.seedstate" 2>/dev/null || :
+}
+
+check_seed_mutation() {
+    local state=$SNAP/.meta/.seedstate out=$SNAP/.meta/seed-mutated.list
+    local ino size mtime ctime path now n
+    [[ -f $state ]] || return 0
+
+    : >"$out"
+    while read -r ino size mtime ctime path; do
+        [[ -f $path ]] || continue                  # --delete dropped our link
+        now=$(stat -c '%i %s %Y %Z' -- "$path" 2>/dev/null) || continue
+        [[ ${now%% *} == "$ino" ]] || continue      # new inode: reposync did it safely
+        [[ $now == "$ino $size $mtime $ctime" ]] && continue
+        printf '%s\n' "$path" >>"$out"
+    done <"$state"
+    rm -f -- "$state"
+
+    n=$(wc -l <"$out" | tr -d ' ')
+    if (( n == 0 )); then
+        rm -f -- "$out"
+        return 0
+    fi
+
+    env_put seed_mutated "$n"
+    warn ""
+    warn "WARNING: reposync rewrote $n file(s) through inodes shared with $SEED_ID."
+    warn "Snapshot $REPOID/$SEED_ID has been changed in place and no longer holds what"
+    warn "it did when it completed, though its status still says complete.  This run's"
+    warn "own snapshot is correct.  Affected paths: $out"
+    warn "Most likely those files were already corrupt in $SEED_ID, which is why they"
+    warn "failed checksum and were re-fetched."
+}
+
 #-- repo id uniqueness --------------------------------------------------------
 # dnf reads only *.repo from reposdir.  If two files define the same [id], dnf resolves
 # the conflict silently and which baseurl you actually mirrored becomes a guess -- so
@@ -440,6 +625,7 @@ while (( $# )); do
         -a|--arch)        ARCHES+=("${2:?missing ARCH}"); shift 2 ;;
         --seed)           SEED_ID=${2:?missing ID};       shift 2 ;;
         --no-seed)        DO_SEED=0;                      shift ;;
+        --no-seed-verify) DO_SEED_VERIFY=0;               shift ;;
         -k|--keep)        KEEP=${2:?missing N};           shift 2 ;;
         -n|--dry-run)     DRY_RUN=1;                      shift ;;
         --no-createrepo)  DO_CREATEREPO=0;                shift ;;
@@ -613,6 +799,10 @@ if (( DRY_RUN )); then
     printf 'repo:     %s\n' "$REPOID"
     printf 'snapshot: %s  (currently: %s)\n' "$SNAP" "$state"
     printf 'seed:     %s\n' "${SEED_ID:-none (full download)}"
+    printf 'verify:   %s\n' \
+        "$( if [[ -z $SEED_ID ]]; then printf 'n/a (no seed)'
+            elif (( DO_SEED_VERIFY )); then printf 'compare %s metadata against upstream' "$SEED_ID"
+            else printf 'skipped'; fi )"
     printf 'group:    %s\n' "$GROUP"
     printf 'umask:    %s\n' "$UMASK"
     printf 'keep:     %s\n' "$( (( KEEP )) && printf '%s' "$KEEP" || printf 'all' )"
@@ -671,6 +861,27 @@ elif (( ! RESUMING )); then
     say "$PROG: no seed; downloading $REPOID in full"
 fi
 
+#-- verify the seed -----------------------------------------------------------
+# Between seeding and reposync: the links exist, so they can be broken selectively,
+# and nothing has been downloaded yet.
+
+if (( ! RESUMING )) && [[ -n $SEED_ID ]]; then
+    set_stage verify
+    if (( DO_SEED_VERIFY )); then
+        if verify_seed "$REPODIR/$SEED_ID"; then
+            env_put seed_verified yes
+        else
+            # Say so plainly rather than let a failed comparison look like a clean one.
+            warn "seed $SEED_ID was NOT verified; a republished package could be"
+            warn "rewritten in place, changing that snapshot.  Continuing anyway."
+            env_put seed_verified no
+        fi
+    else
+        env_put seed_verified skipped
+    fi
+    record_seed_state
+fi
+
 #-- reposync ------------------------------------------------------------------
 
 set_stage reposync
@@ -687,6 +898,8 @@ else
 fi
 env_put reposync_exit "$rc"
 (( rc == 0 )) || exit $EX_REPOSYNC
+
+check_seed_mutation
 
 #-- archive upstream metadata -------------------------------------------------
 

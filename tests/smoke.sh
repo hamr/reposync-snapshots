@@ -9,16 +9,22 @@
 # Needs GNU coreutils (stat -c, du -sb).  Covers everything that does not require a
 # real dnf: sequencing, seeding and hardlink dedup, --delete isolation between
 # snapshots, idempotency, the failure/retry/interrupted paths, --force, pruning,
-# --snapshot-root, per-repo locking, group ownership, repo id uniqueness and argument
-# validation.
+# --snapshot-root, per-repo locking, group ownership, seed verification, repo id
+# uniqueness and argument validation.
 #
-# NOT covered -- needs a real dnf on Linux, see README "Known limitations":
-#   * whether reposync rewrites a same-named package through its existing inode
+# The mock reproduces the two librepo behaviours seed verification exists for:
+#   MOCK_REPUBLISHED  package gets new content AND a new checksum -- an upstream
+#                     rebuild under the same NEVRA, which must be prevented
+#   MOCK_CLOBBER      mock rewrites an existing path in place with '>', the same
+#                     thing open_target_file()'s O_TRUNC does to a hardlink, which
+#                     must be detected
+#
+# NOT covered -- needs a real dnf on Linux:
+#   * the in-place rewrite is modelled on the librepo source, not observed
+#   * check_hardlinkable's refusal path: tripping fs.protected_hardlinks needs a seed
+#     owned by another user, which an unprivileged test cannot stage
 # The mock flock is a no-op, so lock contention here only checks the error path;
 # real flock semantics were verified separately with an fcntl-based shim.
-# check_hardlinkable's refusal path is likewise unexercised: tripping
-# fs.protected_hardlinks needs a seed owned by another user, which an unprivileged
-# test cannot stage.  Only its success path runs here.
 #
 # GROUP is forced to one the test user is actually in, so the ownership checks can run
 # unprivileged on any host.  $GROUP2, when the user belongs to a second group, is used
@@ -72,17 +78,61 @@ EOF
 
 cat >"$BIN/dnf" <<'EOF'
 #!/usr/bin/env bash
-# Mock reposync: materialise $MOCK_PKGS under --download-path, honour --delete,
-# and write upstream repodata when --download-metadata is passed.
+# Mock reposync: materialise $MOCK_PKGS under --download-path, honour --delete, and
+# write upstream repodata when --download-metadata is passed.  Also mocks makecache,
+# which the seed verification needs: it writes repodata into the cachedir named by the
+# -c config, under the hash-suffixed per-repo directory real dnf uses.
+#
+# A package named in $MOCK_REPUBLISHED gets different content AND a different
+# checksum -- an upstream rebuild under the same NEVRA, the one case that makes
+# reposync rewrite a seeded file in place.
 [[ $1 == --version ]] && { echo "4.14.0 (mock)"; exit 0; }
-dl= ; meta=0 ; del=0
+dl= ; meta=0 ; del=0 ; conf= ; repoid= ; sub=
+prev=
 for a in "$@"; do
   case $a in
     --download-path=*)  dl=${a#*=} ;;
     --download-metadata) meta=1 ;;
     --delete)           del=1 ;;
+    --repo=*|--repoid=*) repoid=${a#*=} ;;
+    makecache|reposync) sub=$a ;;
+    -*)                 ;;
+    *)                  [[ $prev == -c ]] && conf=$a ;;
   esac
+  prev=$a
 done
+
+want=${MOCK_PKGS:-foo-1.0-1.x86_64.rpm bar-2.0-1.noarch.rpm}
+
+pkg_content() {
+  case " ${MOCK_REPUBLISHED:-} " in
+    *" $1 "*) printf 'rpmdata:%s:v2' "$1" ;;
+    *)        printf 'rpmdata:%s' "$1" ;;
+  esac
+}
+pkg_csum() { pkg_content "$1" | sha256sum | cut -d' ' -f1; }
+
+emit_repodata() {   # emit_repodata DIR
+  mkdir -p "$1"
+  printf '<repomd><revision>%s</revision></repomd>\n' "${MOCK_REV:-1700000000}" \
+    >"$1/repomd.xml"
+  { printf '<metadata xmlns="http://linux.duke.edu/metadata/common">\n'
+    for p in $want; do
+      printf '<package type="rpm"><location href="Packages/%s"/>' "$p"
+      printf '<checksum type="%s">%s</checksum></package>\n' \
+        "${MOCK_CSUM_TYPE:-sha256}" "$(pkg_csum "$p")"
+    done
+    printf '</metadata>\n'
+  } | gzip >"$1/primary.xml.gz"
+}
+
+if [[ $sub == makecache ]]; then
+  cache=$(sed -n 's/^[[:space:]]*cachedir[[:space:]]*=[[:space:]]*//p' "$conf" 2>/dev/null | tail -1)
+  [[ -n $cache && -n $repoid ]] || { echo "mock dnf: makecache needs -c and --repo" >&2; exit 1; }
+  emit_repodata "$cache/$repoid-mockhash/repodata"
+  exit 0
+fi
+
 [[ -n $dl ]] || { echo "mock dnf: no --download-path" >&2; exit 64; }
 rc=${MOCK_DNF_RC:-0}
 if (( rc != 0 )); then
@@ -90,9 +140,16 @@ if (( rc != 0 )); then
   exit "$rc"
 fi
 mkdir -p "$dl/Packages"
-want=${MOCK_PKGS:-foo-1.0-1.x86_64.rpm bar-2.0-1.noarch.rpm}
 for p in $want; do
-  [[ -f $dl/Packages/$p ]] || { echo "[MOCK] downloading $p"; echo "rpmdata:$p" >"$dl/Packages/$p"; }
+  # $MOCK_CLOBBER reproduces what librepo does to a file that fails checksum: it does
+  # NOT unlink, it opens the existing path with O_TRUNC.  Shell '>' is the same thing,
+  # so a hardlinked seed copy is rewritten through the shared inode.
+  case " ${MOCK_CLOBBER:-} " in
+    *" $p "*) echo "[MOCK] rewriting $p in place"
+              printf 'rpmdata:%s:clobbered' "$p" >"$dl/Packages/$p"; continue ;;
+  esac
+  [[ -f $dl/Packages/$p ]] ||
+    { echo "[MOCK] downloading $p"; pkg_content "$p" >"$dl/Packages/$p"; }
 done
 if (( del )); then
   for f in "$dl"/Packages/*.rpm; do
@@ -101,10 +158,7 @@ if (( del )); then
   done
 fi
 if (( meta )); then
-  mkdir -p "$dl/repodata"
-  printf '<repomd><revision>%s</revision></repomd>\n' "${MOCK_REV:-1700000000}" \
-    >"$dl/repodata/repomd.xml"
-  : >"$dl/repodata/primary.xml.gz"
+  emit_repodata "$dl/repodata"
 fi
 exit 0
 EOF
@@ -427,6 +481,80 @@ else
 
   chgrp -R "$GROUP" "$S/$seed"
 fi
+
+#--- 16. republished packages -------------------------------------------------
+# The case the verification exists for.  librepo skips a seeded package whose checksum
+# matches, but on a mismatch it opens the existing path with O_TRUNC -- which, for a
+# hardlink, rewrites the seed snapshot too.  verify_seed must break our link first.
+echo; echo "16. seed verification"
+FOO=foo-1.0-1.x86_64.rpm
+BAR=bar-2.0-1.noarch.rpm
+
+out=$(run -q "$REPO" 2>&1); rc=$?
+check "baseline sync" 0 "$rc"
+base=$(readlink "$S/latest")
+check "seed was verified" yes "$(ev "$base" seed_verified)"
+
+echo "  (unchanged upstream revision takes the fast path)"
+out=$(run "$REPO" 2>&1); rc=$?
+check "exit 0" 0 "$rc"
+grepped "reports metadata unchanged" 'upstream metadata unchanged since' "$out"
+unchanged=$(readlink "$S/latest")
+check "nothing republished" "" "$(ev "$unchanged" republished)"
+check "foo still shares the seed's inode" "$(stat -c %i "$S/$base/Packages/$FOO")" \
+  "$(stat -c %i "$S/$unchanged/Packages/$FOO")"
+
+echo "  (a package rebuilt upstream under the same name is unlinked, not clobbered)"
+seed=$(readlink "$S/latest")
+seed_ino=$(stat -c %i "$S/$seed/Packages/$FOO")
+seed_bar_ino=$(stat -c %i "$S/$seed/Packages/$BAR")
+out=$(MOCK_REPUBLISHED="$FOO" MOCK_REV=1700000099 run "$REPO" 2>&1); rc=$?
+new=$(readlink "$S/latest")
+check "exit 0" 0 "$rc"
+grepped "reports the republication" '1 package\(s\) republished upstream' "$out"
+check "recorded in run.env" 1 "$(ev "$new" republished)"
+check "foo landed on a new inode" "changed" \
+  "$( [[ $(stat -c %i "$S/$new/Packages/$FOO") == "$seed_ino" ]] && echo same || echo changed )"
+check "new snapshot has the rebuilt content" "rpmdata:$FOO:v2" \
+  "$(cat "$S/$new/Packages/$FOO")"
+
+echo "  (and the seed is untouched -- the whole point)"
+check "seed keeps its own inode" "$seed_ino" "$(stat -c %i "$S/$seed/Packages/$FOO")"
+check "seed keeps the original content" "rpmdata:$FOO" "$(cat "$S/$seed/Packages/$FOO")"
+check "no mutation detected" "" "$(ev "$new" seed_mutated)"
+checkno "no mutation evidence file" "$S/$new/.meta/seed-mutated.list"
+
+echo "  (dedup is preserved for everything that did not change)"
+check "bar is still shared with the seed" "$seed_bar_ino" \
+  "$(stat -c %i "$S/$new/Packages/$BAR")"
+
+echo "  (the backstop catches a rewrite verification could not predict)"
+# A corrupt seed file fails checksum against metadata that did not change, so
+# verify_seed cannot know about it and reposync rewrites it through the shared inode.
+seed=$(readlink "$S/latest")
+victim_ino=$(stat -c %i "$S/$seed/Packages/$BAR")
+out=$(MOCK_CLOBBER="$BAR" run "$REPO" 2>&1); rc=$?
+new=$(readlink "$S/latest")
+check "run still completes" 0 "$rc"
+check "mutation counted" 1 "$(ev "$new" seed_mutated)"
+checkf "evidence file written" "$S/$new/.meta/seed-mutated.list"
+grepped "names the affected path" "Packages/$BAR" "$(cat "$S/$new/.meta/seed-mutated.list")"
+grepped "warns loudly" 'rewrote 1 file\(s\) through inodes shared with' "$out"
+grepped "names the damaged snapshot" "$seed has been changed in place" "$out"
+check "the seed really was written through" "$victim_ino" \
+  "$(stat -c %i "$S/$seed/Packages/$BAR")"
+check "and its content really did change" "rpmdata:$BAR:clobbered" \
+  "$(cat "$S/$seed/Packages/$BAR")"
+checkno "state file cleaned up" "$S/$new/.meta/.seedstate"
+
+echo "  (--no-seed-verify opts out and says so)"
+out=$(MOCK_REV=1700000100 run -q --no-seed-verify "$REPO" 2>&1); rc=$?
+check "exit 0" 0 "$rc"
+check "recorded as skipped" skipped "$(ev "$(readlink "$S/latest")" seed_verified)"
+out=$(run --dry-run "$REPO" 2>&1)
+grepped "dry run reports verification" 'verify: *compare .* against upstream' "$out"
+out=$(run --dry-run --no-seed-verify "$REPO" 2>&1)
+grepped "dry run reports opt-out" 'verify: *skipped' "$out"
 
 echo
 printf '%s\n' "----------------------------------------"

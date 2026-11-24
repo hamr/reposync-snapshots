@@ -124,6 +124,7 @@ conf:     /home/hamr/src/reposync-sdr/dnf/dnf.conf
 repo:     sdr-sle-15-sp6-module-basesystem
 snapshot: …/snapshots/sdr-sle-15-sp6-module-basesystem/2026-11-20.1  (currently: absent)
 seed:     2026-11-20.0
+verify:   compare 2026-11-20.0 metadata against upstream
 group:    csgdev
 umask:    0002
 keep:     all
@@ -145,6 +146,7 @@ latest:      …/snapshots/sdr-sle-15-sp6-module-basesystem/latest -> 2026-11-20
 | `-a, --arch ARCH` | Architecture to sync, repeatable. Default: `x86_64` and `noarch`. |
 | `--seed ID` | Seed from this snapshot instead of the newest complete one. |
 | `--no-seed` | Start from an empty directory and download everything. |
+| `--no-seed-verify` | Skip the check for packages republished upstream under a name the seed already has. See [Why seeded packages are verified](#why-seeded-packages-are-verified). |
 | `-k, --keep N` | Keep the newest N complete snapshots; prune older. Default: keep all. |
 | `-n, --dry-run` | Report the plan and exit. |
 | `--no-createrepo` | Skip metadata regeneration. |
@@ -219,11 +221,12 @@ snapshot, so a pin stays reproducible.
   .meta/
     status                   # complete | failed | in_progress
     run.env                  # argv, seed, timings, exit codes, package count,
-                             #   versions, group and umask
+                             #   versions, group, umask, seed verification
     rpms.list                # every .rpm, snapshot-relative, one per line, sorted
     reposync.log
     createrepo.log
-    upstream-repodata/       # upstream's repomd.xml and signatures, archived
+    seed-mutated.list        # only if the seed was written through; see below
+    upstream-repodata/       # upstream's repomd.xml, primary.xml and signatures
 ```
 
 ### Why metadata is regenerated
@@ -329,6 +332,53 @@ checks, since it re-enters a snapshot that was already seeded.
 
 `--dry-run` runs every check, so it tells you whether a real run would be refused.
 
+## Why seeded packages are verified
+
+Seeding is only safe if nothing ever writes through a seeded file's inode. Tracing the
+download path settles what actually happens:
+
+| Layer | Behaviour |
+|---|---|
+| `reposync.py` | No existence or checksum check. Builds payloads for every package and hands them to dnf core. |
+| `dnf/base.py` | No check either; `_select_remote_pkgs` splits by repo type, not by what is on disk. |
+| `librepo` `lr_download_packages()` | **The check.** Opens the local file, compares checksums, and on a match logs *"already downloaded (checksum matches)"* and `continue`s — no download target is created, the file is never opened for writing. |
+| `librepo` `open_target_file()` | On a **mismatch**, the file is *not* unlinked. It is opened `O_CREAT\|O_TRUNC\|O_RDWR` at its final path — truncated and rewritten in place. |
+
+So a seeded package is safe exactly while its checksum matches current upstream
+metadata, which is the overwhelming majority of the time and is why seeding saves
+bandwidth at all. Only two things cause a mismatch:
+
+**Upstream republished the package** under the same NEVRA. This is *prevented*. Before
+`reposync` runs, the script compares the seed's archived `primary.xml` against current
+upstream metadata and unlinks our link to every package whose checksum changed.
+Unlinking touches only the new snapshot — the seed keeps its inode — so `reposync`
+finds the path absent and downloads into a fresh one. Everything unchanged stays
+hardlinked, so dedup is unaffected.
+
+Neither side of that comparison requires hashing a package: both checksums come from
+metadata. The seed archived its own at `.meta/upstream-repodata/`, and `dnf makecache`
+supplies the current one. And when `repomd.xml`'s `<revision>` is unchanged since the
+seed, the metadata is byte-identical and the comparison is skipped entirely — the
+common case costs nothing.
+
+**The seed's own copy is corrupt.** Metadata cannot reveal this: both sides agree on
+the checksum while the bytes on disk do not match either. This is *detected* rather
+than prevented. The script records `inode:size:mtime:ctime` for every hardlinked file
+before the sync and re-stats afterwards; an unchanged inode with a changed size or
+timestamp proves a write landed on shared storage. The affected paths go to
+`.meta/seed-mutated.list`, `seed_mutated=N` lands in `run.env`, and the run warns
+loudly naming the damaged snapshot. The run still completes, because the *new* snapshot
+is correct — it is the older one that needs attention.
+
+That detection is a net, not a guarantee: timestamps are second-granular, so a rewrite
+that preserves file size within the same second would slip through. Prevention is the
+guarantee; this catches the case prevention structurally cannot see.
+
+If the comparison cannot be made at all — no `python3`, no archived metadata, a failed
+`makecache` — the run says so explicitly and continues rather than implying the seed
+was checked. `--no-seed-verify` opts out; `run.env` records `seed_verified` as
+`yes`, `no`, or `skipped` either way.
+
 ## How the deduplication works
 
 A run hardlink-seeds the new snapshot from the most recent **complete** one, then points
@@ -345,6 +395,10 @@ done
 dnf … reposync --delete --newest-only --download-metadata --norepopath \
     --download-path=snapshots/<repoid>/2026-11-20.0
 ```
+
+Between those two steps the seed is verified and any republished package is unlinked,
+so `reposync` never rewrites a shared inode — see
+[Why seeded packages are verified](#why-seeded-packages-are-verified).
 
 Whatever directory structure upstream uses is preserved as-is.
 
@@ -402,44 +456,46 @@ many repos in parallel and see cache errors, give each repo its own `--root`.
   `--repoid` flags in one `dnf` call anyway.
 - **Same-day numbering can restart at 0** if every snapshot for that date has been
   pruned. Sequence numbers are `max+1` over what exists on disk.
-- **Hardlink safety depends on writers using rename, not in-place rewrite.** If
-  `reposync` ever rewrote an existing same-named package through its existing inode, it
-  would mutate the seed snapshot too. `createrepo_c` is known-safe (it builds a temp
-  `.repodata/` and renames), and the script removes `repodata/` outright before
-  regenerating. The `reposync` case has **not yet been confirmed on real dnf** — worth
-  verifying before trusting this in production:
+- **`reposync` rewrites mismatched packages in place** — confirmed in the librepo
+  source, not merely suspected. This is handled; see
+  [Why seeded packages are verified](#why-seeded-packages-are-verified) for the
+  mechanism and the one case that is only detected rather than prevented.
 
-  ```sh
-  stat -c %i snapshots/<repoid>/latest/Packages/some.rpm   # note the inode
-  # corrupt the local copy, re-run, then compare inodes
-  ```
-
-  If the inode is reused, add a pre-sync pass that unlinks files failing verification.
-
-Two behaviours that were previously listed here have since been confirmed: `--norepopath`
-does suppress the nested `<repoid>/` level, and `reposync --delete` removes only
-packages, so `.meta/` survives inside the download path.
+Three behaviours that were previously listed here have since been confirmed:
+`--norepopath` does suppress the nested `<repoid>/` level, `reposync --delete` removes
+only packages so `.meta/` survives inside the download path, and the in-place rewrite
+above.
 
 ## Development
 
 ```sh
-tests/smoke.sh            # 119 assertions, mocked dnf / createrepo_c / flock / getent
+tests/smoke.sh            # 148 assertions, mocked dnf / createrepo_c / flock / getent
 KEEP_LAB=1 tests/smoke.sh # leave the scratch tree behind to poke at
 ```
 
 The mocks mean the suite runs anywhere with GNU coreutils, including macOS, in a
 second or so. It covers sequencing, seeding and hardlink dedup, `--delete` isolation
 between snapshots, idempotency, the failure/retry/interrupted paths, `--force`,
-pruning, `--snapshot-root`, per-repo locking, group ownership, repo id uniqueness and
-argument validation. It forces `GROUP` to one the invoking user is actually in, so the
-ownership checks run unprivileged anywhere.
+pruning, `--snapshot-root`, per-repo locking, group ownership, seed verification, repo
+id uniqueness and argument validation. It forces `GROUP` to one the invoking user is
+actually in, so the ownership checks run unprivileged anywhere.
 
-It does **not** cover anything that needs a real dnf — the inode question under Known
-limitations above, plus the mock `flock` being a no-op (real `flock` semantics were
-verified separately with an `fcntl`-based shim). `check_hardlinkable`'s refusal path is
-also unexercised: tripping `fs.protected_hardlinks` needs a seed owned by a different
-user, which an unprivileged test cannot stage. Treat a green suite as "the control flow
-is intact", not "it works against a real repository".
+The seed verification tests are worth knowing about, because the mock reproduces the
+two librepo behaviours the feature exists for. `MOCK_REPUBLISHED` gives a package new
+content *and* a new checksum — an upstream rebuild under the same NEVRA.
+`MOCK_CLOBBER` makes the mock rewrite an existing path in place with `>`, which is
+exactly what `open_target_file()`'s `O_TRUNC` does to a hardlink. The suite asserts
+that the first is prevented and the second is detected, and in the detection case it
+checks that the seed's bytes really did change — the test proves the hazard, not just
+the plumbing.
+
+What it does **not** cover still needs a real dnf. The mock `flock` is a no-op (real
+`flock` semantics were verified separately with an `fcntl`-based shim), and
+`check_hardlinkable`'s refusal path is unexercised, since tripping
+`fs.protected_hardlinks` needs a seed owned by a different user that an unprivileged
+test cannot stage. The in-place rewrite is modelled on the librepo source rather than
+observed, so the first real sync is still worth watching. Treat a green suite as "the
+control flow is intact", not "it works against a real repository".
 
 Written in bash deliberately — the work is process orchestration, path arithmetic and
 status files. The CLI, the `.meta/status` semantics and the on-disk layout are the
