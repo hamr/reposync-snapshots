@@ -4,3 +4,7 @@
 /dnf/cache/
 /dnf/createrepo-cache/
 .lock
+
+__pycache__/
+*.pyc
+.pytest_cache/
