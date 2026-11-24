@@ -4,6 +4,7 @@ Wording and layout are part of the contract -- tests/smoke.sh greps both -- so t
 render the same text the shell version did, down to the 11-space log-tail indent.
 """
 
+from . import external
 from .snapshot import STATUS_IN_PROGRESS, Snapshot, count_rpms
 
 TAIL_INDENT = " " * 11
@@ -48,14 +49,11 @@ def report_failure(snap: Snapshot, state: str, prog: str) -> str:
     ]
 
     log = snap.meta / ("createrepo.log" if stage == "createrepo" else "reposync.log")
-    try:
-        content = log.read_text()
-    except OSError:
-        content = ""
-    if content:
+    lines = external.tail(log, TAIL_LINES).split("\n")[:-1]
+    if lines:
         out.append(f"  log:   {log}\n")
         out.append("  tail:\n")
-        for line in content.splitlines()[-TAIL_LINES:]:
+        for line in lines:
             out.append(f"{TAIL_INDENT}{line}\n")
 
     out.append(f"""
