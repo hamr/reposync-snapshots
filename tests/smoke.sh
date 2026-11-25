@@ -6,6 +6,13 @@
 #   SCRIPT=/path/to/it tests/smoke.sh
 #   KEEP_LAB=1 tests/smoke.sh       # leave the scratch tree behind for inspection
 #
+# This is the end-to-end half.  The unit tests are pytest, in tests/test_*.py:
+#
+#   pytest                                    # where pytest is installed
+#   uv run --with pytest --no-project pytest  # externally-managed python
+#
+# Run both.  See README "Development".
+#
 # Needs GNU coreutils (stat -c, du -sb).  Covers everything that does not require a
 # real dnf: sequencing, seeding and hardlink dedup, --delete isolation between
 # snapshots, idempotency, the failure/retry/interrupted paths, --force, pruning,

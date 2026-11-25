@@ -468,17 +468,55 @@ above.
 
 ## Development
 
+There are two suites, and they do different jobs. Run both.
+
 ```sh
-tests/smoke.sh            # 148 assertions, mocked dnf / createrepo_c / flock / getent
-KEEP_LAB=1 tests/smoke.sh # leave the scratch tree behind to poke at
+pytest                      # unit: 138 cases, the logic in isolation
+tests/smoke.sh              # end-to-end: 148 assertions against the real CLI
 ```
 
-The mocks mean the suite runs anywhere with GNU coreutils, including macOS, in a
-second or so. It covers sequencing, seeding and hardlink dedup, `--delete` isolation
-between snapshots, idempotency, the failure/retry/interrupted paths, `--force`,
-pruning, `--snapshot-root`, per-repo locking, group ownership, seed verification, repo
-id uniqueness and argument validation. It forces `GROUP` to one the invoking user is
+### Unit tests
+
+```sh
+pytest                                        # wherever pytest is installed
+uv run --with pytest --no-project pytest      # no venv, nothing installed globally
+pytest tests/test_verify.py -k inode -v       # one file, matching names, verbose
+```
+
+The second form is what to use on a machine whose Python is externally managed —
+Homebrew's and most distributions' are — since it needs neither a virtualenv in the
+tree nor a global install. A root `conftest.py` puts the repository on `sys.path`, so
+there is no install step and no `PYTHONPATH` to set.
+
+These cover what the end-to-end suite can only reach through a whole sync: snapshot
+ID ordering across the sequence field, `run.env`'s last-wins rule, `abspath` on paths
+that do not exist yet, `primary_diff`'s treatment of a changed checksum *type*, the
+mutation detector, the `repos.d` parser, and argument parsing. Being able to test
+these directly is most of the reason the Python port happened.
+
+They run unprivileged anywhere: `GROUP` is pointed at the invoking user's own group
+for the duration, and the one test needing a second group skips itself when the user
+has only one.
+
+### End-to-end tests
+
+```sh
+tests/smoke.sh                                 # mocked dnf / createrepo_c / flock / getent
+KEEP_LAB=1 tests/smoke.sh                      # leave the scratch tree behind to poke at
+SCRIPT=/path/to/implementation tests/smoke.sh  # test something other than ../reposync-snapshot
+```
+
+The mocks mean this runs anywhere with GNU coreutils, including macOS, in a second or
+so. It covers sequencing, seeding and hardlink dedup, `--delete` isolation between
+snapshots, idempotency, the failure/retry/interrupted paths, `--force`, pruning,
+`--snapshot-root`, per-repo locking, group ownership, seed verification, repo id
+uniqueness and argument validation. It forces `GROUP` to one the invoking user is
 actually in, so the ownership checks run unprivileged anywhere.
+
+`SCRIPT=` matters more than it looks: the suite is a black-box harness that only
+knows the CLI, the exit codes, the on-disk layout and the message text. That is what
+makes it usable as an acceptance test for a reimplementation rather than only for the
+code it grew up with.
 
 The seed verification tests are worth knowing about, because the mock reproduces the
 two librepo behaviours the feature exists for. `MOCK_REPUBLISHED` gives a package new
@@ -497,9 +535,31 @@ test cannot stage. The in-place rewrite is modelled on the librepo source rather
 observed, so the first real sync is still worth watching. Treat a green suite as "the
 control flow is intact", not "it works against a real repository".
 
-Written in bash deliberately — the work is process orchestration, path arithmetic and
-status files. The CLI, the `.meta/status` semantics and the on-disk layout are the
-contract; a future Python port should preserve all three. Reasons to port: JSON
-manifests instead of `key=value`, parallel repo syncs with aggregated status, or
-retention by age as well as count. (Diffing two snapshots' package sets was on this
-list; `.meta/rpms.list` made it a `diff`.)
+### A port to Python is in progress
+
+Two implementations are in the tree at once:
+
+| | |
+|---|---|
+| `reposync-snapshot` | bash, the shipped tool, 148/148 |
+| `reposync-snapshot.py` + `reposync_snapshot/` | Python, 145/148 |
+
+The bash script stays the entry point until the Python one is green, so there is no
+window where the tool is broken. The three outstanding failures are all one known
+cause: `MOCK_FLOCK_BUSY` cannot intercept `fcntl.flock`, because the Python version
+has no `flock` binary to put on `PATH`. That test is reworked into real lock
+contention when the entry points swap.
+
+It was bash deliberately — the work is process orchestration, path arithmetic and
+status files. What ended that was seed verification needing to parse `primary.xml`,
+which made `python3` a hard runtime dependency and so spent the argument for staying.
+Multi-repo support is next and is markedly cleaner in Python, so porting first means
+building it once.
+
+The CLI, the `.meta/status` semantics and the on-disk layout are the contract, and
+the port preserves all three — `run.env` deliberately stays `key=value` rather than
+becoming JSON, because changing it would break both the on-disk contract and every
+assertion in the end-to-end suite, turning a verifiable rewrite into an unverifiable
+one. Still on the list afterwards: JSON manifests, parallel repo syncs with
+aggregated status, retention by age as well as count. (Diffing two snapshots' package
+sets was on this list; `.meta/rpms.list` made it a `diff`.)
