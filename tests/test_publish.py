@@ -56,7 +56,6 @@ def appliance(monkeypatch):
 def run_publish(snap, appliance, **kw):
     options = dict(
         repository=repo_name_for(REPO, SNAP_ID),
-        blob_store="default",
         nexus_url=None,
         dry_run=False,
         lockfile=snap.repodir / ".publish.lock",

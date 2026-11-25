@@ -113,12 +113,11 @@ def execute(
     nexus: Nexus,
     plan: Plan,
     snap: Snapshot,
-    blob_store: str,
     say: Callable[[str], None],
 ) -> None:
     if plan.create:
         say(f"creating raw repository {plan.repository}")
-        nexus.create_raw_hosted(plan.repository, blob_store)
+        nexus.create_raw_hosted(plan.repository)
 
     total = len(plan.upload)
     for index, relpath in enumerate(plan.upload, start=1):
@@ -130,7 +129,6 @@ def execute(
 def publish(
     snap: Snapshot,
     repository: str,
-    blob_store: str,
     nexus_url: Optional[str],
     dry_run: bool,
     lockfile: Path,
@@ -198,7 +196,7 @@ def publish(
             return EX_OK
 
         try:
-            execute(nexus, plan, snap, blob_store, say)
+            execute(nexus, plan, snap, say)
         except NexusError as exc:
             raise PublishError(EX_NEXUS, str(exc))
 

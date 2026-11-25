@@ -11,6 +11,7 @@ import os
 __all__ = [
     "EX_OK", "EX_USAGE", "EX_REPOSYNC", "EX_CREATEREPO", "EX_FS", "EX_STATE",
     "EX_NEXUS", "GROUP", "UMASK", "umask_value",
+    "DEFAULT_NEXUS_USER", "NEXUS_BLOB_STORE",
 ]
 
 #-- exit codes ----------------------------------------------------------------
@@ -23,6 +24,18 @@ EX_CREATEREPO = 3
 EX_FS = 4
 EX_STATE = 5
 EX_NEXUS = 6        # reposync-publish only: the appliance or the transport refused
+
+#-- Nexus ---------------------------------------------------------------------
+# The account is overridable from the environment, since a different operator may
+# publish; the blob store is not.  It is a property of the appliance rather than of
+# a run, so it is fixed here where it can be seen rather than passed on every
+# invocation and silently forgotten once.
+#
+# Note the blob store only takes effect when a repository is *created*.  An existing
+# repository keeps whatever store it was made with.
+
+DEFAULT_NEXUS_USER = "admin"
+NEXUS_BLOB_STORE = "nersc-sdr"
 
 #-- ownership defaults --------------------------------------------------------
 # Snapshots are managed by a team, not one account, so everything this package

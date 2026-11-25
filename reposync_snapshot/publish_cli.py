@@ -19,14 +19,13 @@ def usage_text(prog: str) -> str:
 Usage: {prog} [options] REPOID
 
 Publish one complete snapshot to a Nexus raw repository, one repository per
-snapshot, named REPOID-SNAPSHOT by default.
+snapshot, named REPOID-SNAPSHOT by default and created in the nersc-sdr blob
+store.
 
 Options:
   -s, --snapshot ID   snapshot to publish (required; there is no default)
       --repo-name NAME
                       Nexus repository to use instead of the derived name
-      --blob-store NAME
-                      blob store for a repository this creates (default: default)
       --nexus-url URL base URL of the appliance; overrides NEXUS_URL
   -r, --root DIR      project root (default: directory containing this script)
       --snapshot-root DIR
@@ -74,7 +73,6 @@ class PublishOptions:
     repoid: str = ""
     snapshot_id: str = ""
     repo_name: Optional[str] = None
-    blob_store: str = "default"
     nexus_url: Optional[str] = None
     root: Optional[str] = None
     snapshot_root: Optional[str] = None
@@ -93,7 +91,6 @@ def _build_parser(prog: str) -> _Parser:
     p = _Parser(prog=prog, add_help=False)
     p.add_argument("-s", "--snapshot", dest="snapshot_id", metavar="ID")
     p.add_argument("--repo-name", dest="repo_name", metavar="NAME")
-    p.add_argument("--blob-store", dest="blob_store", default="default", metavar="NAME")
     p.add_argument("--nexus-url", dest="nexus_url", metavar="URL")
     p.add_argument("-r", "--root", metavar="DIR")
     p.add_argument("--snapshot-root", dest="snapshot_root", metavar="DIR")
@@ -139,7 +136,6 @@ def parse_args(argv: list[str], prog: str) -> PublishOptions:
         repoid=repoid,
         snapshot_id=ns.snapshot_id,
         repo_name=ns.repo_name,
-        blob_store=ns.blob_store,
         nexus_url=ns.nexus_url,
         root=ns.root,
         snapshot_root=ns.snapshot_root,

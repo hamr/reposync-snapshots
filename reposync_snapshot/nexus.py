@@ -22,12 +22,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Optional
 
+from . import DEFAULT_NEXUS_USER, NEXUS_BLOB_STORE
+
 # Nexus rejects names outside this shape with a 400 that does not say which part
 # offended.  Checking first lets us name the offender instead.
 REPO_NAME_RE = re.compile(r"^[a-zA-Z0-9\-][a-zA-Z0-9_\-.]*$")
-
-# The deployment publishes as admin, so only the URL and token have to be supplied.
-DEFAULT_USER = "admin"
 
 ASSETS_PAGE = "/service/rest/v1/assets"
 RAW_HOSTED = "/service/rest/v1/repositories/raw/hosted"
@@ -60,7 +59,7 @@ class Credentials:
         here rather than reaching the appliance and coming back 401.
         """
         url = (url or os.environ.get("NEXUS_URL", "")).strip()
-        user = os.environ.get("NEXUS_USER", "").strip() or DEFAULT_USER
+        user = os.environ.get("NEXUS_USER", "").strip() or DEFAULT_NEXUS_USER
         secret = os.environ.get("NEXUS_TOKEN", "").strip()
 
         problems = []
@@ -125,8 +124,12 @@ class Nexus:
                 return True
         return False
 
-    def create_raw_hosted(self, name: str, blob_store: str = "default") -> None:
-        """Create a raw hosted repo.  Needs nx-repository-admin on the credential."""
+    def create_raw_hosted(self, name: str, blob_store: str = NEXUS_BLOB_STORE) -> None:
+        """Create a raw hosted repo.
+
+        The blob store is fixed in __init__.py rather than passed per run: it is a
+        property of the appliance.  The argument exists so tests can vary it.
+        """
         body = json.dumps({
             "name": name,
             "online": True,

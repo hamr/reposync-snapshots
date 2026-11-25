@@ -9,8 +9,9 @@ to be right for them to pass.
 
 import pytest
 
+from reposync_snapshot import NEXUS_BLOB_STORE
 from reposync_snapshot.nexus import (
-    DEFAULT_USER,
+    DEFAULT_NEXUS_USER,
     Credentials,
     Nexus,
     NexusError,
@@ -45,7 +46,7 @@ def test_user_defaults_to_admin(monkeypatch):
     monkeypatch.setenv("NEXUS_URL", "https://n.example")
     monkeypatch.delenv("NEXUS_USER", raising=False)
     monkeypatch.setenv("NEXUS_TOKEN", "tok")
-    assert Credentials.resolve().user == DEFAULT_USER == "admin"
+    assert Credentials.resolve().user == DEFAULT_NEXUS_USER == "admin"
 
 
 def test_an_explicit_user_still_wins(monkeypatch):
@@ -160,8 +161,16 @@ def test_repository_exists(nexus):
 
 def test_create_raw_hosted(nexus):
     fake, client = nexus
-    client.create_raw_hosted("made", blob_store="default")
+    client.create_raw_hosted("made")
     assert "made" in fake.state.repositories
+
+
+def test_the_configured_blob_store_is_the_one_sent(nexus):
+    # Fixed in __init__.py rather than passed per run, so this is the only place
+    # a typo in it would show up.
+    fake, client = nexus
+    client.create_raw_hosted("made")
+    assert fake.state.blob_store_of("made") == NEXUS_BLOB_STORE == "nersc-sdr"
 
 
 def test_creating_twice_raises(nexus):

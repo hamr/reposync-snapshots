@@ -34,9 +34,15 @@ class FakeNexusState:
         self.fail_upload_status: int = 500
         self._uploads = 0
 
-    def add_repository(self, name: str) -> None:
-        self.repositories[name] = {"name": name, "format": "raw", "type": "hosted"}
+    def add_repository(self, name: str, blob_store: str = "default") -> None:
+        self.repositories[name] = {
+            "name": name, "format": "raw", "type": "hosted",
+            "storage": {"blobStoreName": blob_store},
+        }
         self.assets.setdefault(name, {})
+
+    def blob_store_of(self, name: str) -> str:
+        return self.repositories[name]["storage"]["blobStoreName"]
 
     def paths(self, name: str) -> list[str]:
         return sorted(self.assets.get(name, {}))
@@ -111,7 +117,8 @@ class _Handler(BaseHTTPRequestHandler):
             name = body.get("name", "")
             if name in self.state.repositories:
                 return self._send(400, {"message": "repository already exists"})
-            self.state.add_repository(name)
+            self.state.add_repository(
+                name, body.get("storage", {}).get("blobStoreName", ""))
             return self._send(201)
 
         return self._send(404, {"message": "not found"})

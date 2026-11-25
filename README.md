@@ -337,6 +337,7 @@ there.
 
 | | |
 |---|---|
+| Creates the repository in the `nersc-sdr` blob store | fixed in `reposync_snapshot/__init__.py`; only applies at creation, since an existing repository keeps the store it was made with |
 | Refuses anything not `complete` | a failed or interrupted snapshot is not publishable |
 | Checks the tree against `.meta/rpms.list` | catches a snapshot that changed after it completed, before that gets copied into Nexus — costs a walk, no hashing |
 | Takes `snapshots/<repoid>/.publish.lock` | its own lock, so two publishes cannot collide and publishing never blocks a sync |
@@ -357,7 +358,6 @@ by name, but deleting from it is not this tool's job.
 |---|---|
 | `-s, --snapshot ID` | Snapshot to publish. **Required.** |
 | `--repo-name NAME` | Use this Nexus repository instead of the derived name. |
-| `--blob-store NAME` | Blob store for a repository this creates. Default: `default`. |
 | `--nexus-url URL` | Base URL of the appliance; overrides `NEXUS_URL`. |
 | `-r, --root DIR`, `--snapshot-root DIR` | As `reposync-snapshot`. |
 | `-n, --dry-run` | Report what would be created and uploaded; change nothing. |
@@ -589,7 +589,7 @@ above.
 There are two suites, and they do different jobs. Run both.
 
 ```sh
-pytest                      # unit: 200 cases, the logic in isolation
+pytest                      # unit: 201 cases, the logic in isolation
 tests/smoke.sh              # end-to-end: 151 assertions against the real CLI
 ```
 
