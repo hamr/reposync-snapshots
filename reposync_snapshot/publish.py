@@ -16,7 +16,13 @@ from typing import Callable, Optional
 from . import EX_FS, EX_NEXUS, EX_OK, EX_STATE, EX_USAGE, NEXUS_BLOB_STORE
 from . import external
 from .nexus import Credentials, Nexus, NexusError, valid_repo_name
-from .snapshot import STATUS_COMPLETE, Snapshot, snapshot_files, status_of
+from .snapshot import (
+    STATUS_COMPLETE,
+    Snapshot,
+    integrity_problems,
+    snapshot_files,
+    status_of,
+)
 
 
 class PublishError(Exception):
@@ -225,33 +231,14 @@ def check_publishable(snap: Snapshot) -> None:
 
 
 def check_intact(snap: Snapshot) -> None:
-    """Compare the tree against the inventory the run recorded.
+    """Refuse a snapshot that no longer matches the inventory its run recorded.
 
-    Costs a walk and no hashing.  It catches a snapshot that changed after it
-    completed -- a seed written through a shared inode, a half-finished prune, a
-    stray deletion -- before that gets copied into Nexus and published as though it
-    were the thing the run produced.
+    The comparison itself lives in snapshot.py, since the lint wants the same
+    answer and should not have to import the Nexus publisher to get it.
     """
-    recorded = snap.meta / "rpms.list"
-    try:
-        expected = set(recorded.read_text().splitlines())
-    except OSError:
-        raise PublishError(EX_FS, f"{snap.snap_id} has no .meta/rpms.list to check against")
-
-    present = {p for p in snapshot_files(snap.path) if p.endswith(".rpm")}
-    missing = sorted(expected - present)
-    extra = sorted(present - expected)
-    if missing or extra:
-        detail = []
-        if missing:
-            detail.append(f"{len(missing)} missing (e.g. {missing[0]})")
-        if extra:
-            detail.append(f"{len(extra)} unexpected (e.g. {extra[0]})")
-        raise PublishError(
-            EX_FS,
-            f"{snap.repoid}/{snap.snap_id} no longer matches its own rpms.list: "
-            + ", ".join(detail),
-        )
+    problem = integrity_problems(snap)
+    if problem:
+        raise PublishError(EX_FS, f"{snap.repoid}/{snap.snap_id} {problem}")
 
 
 def build_plan(

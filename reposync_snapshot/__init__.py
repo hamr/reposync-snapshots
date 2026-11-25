@@ -10,7 +10,7 @@ import os
 
 __all__ = [
     "EX_OK", "EX_USAGE", "EX_REPOSYNC", "EX_CREATEREPO", "EX_FS", "EX_STATE",
-    "EX_NEXUS", "GROUP", "UMASK", "umask_value",
+    "EX_NEXUS", "EX_PROBLEMS", "GROUP", "UMASK", "umask_value",
     "DEFAULT_NEXUS_USER", "NEXUS_BLOB_STORE",
 ]
 
@@ -24,6 +24,8 @@ EX_CREATEREPO = 3
 EX_FS = 4
 EX_STATE = 5
 EX_NEXUS = 6        # reposync-publish only: the appliance or the transport refused
+EX_PROBLEMS = 7     # reposync-lint only: the tree has problems, distinct from a
+                    # usage error so a wrapper can tell them apart
 
 #-- Nexus ---------------------------------------------------------------------
 # The account is overridable from the environment, since a different operator may

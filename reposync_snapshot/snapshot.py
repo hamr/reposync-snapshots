@@ -195,6 +195,37 @@ def write_rpm_list(root: Path) -> int:
     return len(paths)
 
 
+def integrity_problems(snap: "Snapshot") -> Optional[str]:
+    """How the tree differs from the inventory the run recorded, or None.
+
+    Costs a walk and no hashing.  It catches a snapshot that changed after it
+    completed -- a seed written through a shared inode, a half-finished prune, a
+    stray deletion.
+
+    Returns a description rather than raising, because two callers want different
+    things from the same answer: the publisher refuses, the lint reports.  The
+    description carries no repo or snapshot prefix, so each can frame it.
+    """
+    recorded = snap.meta / "rpms.list"
+    try:
+        expected = set(recorded.read_text().splitlines())
+    except OSError:
+        return "has no .meta/rpms.list to check against"
+
+    present = {p for p in _rpms(snap.path)}
+    missing = sorted(expected - present)
+    extra = sorted(present - expected)
+    if not (missing or extra):
+        return None
+
+    detail = []
+    if missing:
+        detail.append(f"{len(missing)} missing (e.g. {missing[0]})")
+    if extra:
+        detail.append(f"{len(extra)} unexpected (e.g. {extra[0]})")
+    return "no longer matches its own rpms.list: " + ", ".join(detail)
+
+
 class Snapshot:
     """One snapshot directory and its .meta contract."""
 

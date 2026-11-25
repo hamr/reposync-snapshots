@@ -22,6 +22,7 @@ from . import (
     umask_value,
 )
 from . import external, repos, verify
+from .lint import cheap_findings
 from .cli import Options
 from .ownership import (
     OwnershipError,
@@ -202,6 +203,33 @@ class Runner:
             snap_id = f"{today}.{next_seq(self.repodir, today)}"
         self.snap = Snapshot(self.repodir, snap_id, opts.repoid)
         return snap_id
+
+    def note_problems(self) -> None:
+        """Mention anything wrong with this repo's tree, and point at the lint.
+
+        Only the checks that cost nothing -- a status read per snapshot and one
+        directory scan.  The expensive ones walk whole trees and belong to
+        reposync-lint, which this names rather than doing its work.
+
+        Never blocks the sync: a messy tree is a reason to tell someone, not a
+        reason to stop mirroring.  The snapshot this run is building is excluded,
+        or every --retry would report the thing it is fixing.
+        """
+        assert self.snap
+        findings = cheap_findings(self.repodir, self.opts.repoid,
+                                  skip=self.snap.snap_id)
+        if not findings:
+            return
+        incomplete = sum(1 for f in findings if is_snap_id(f.subject))
+        others = len(findings) - incomplete
+        parts = []
+        if incomplete:
+            parts.append(f"{incomplete} incomplete snapshot"
+                         f"{'s' if incomplete != 1 else ''}")
+        if others:
+            parts.append(f"{others} other problem{'s' if others != 1 else ''}")
+        self.warn(f"{' and '.join(parts)} in this repo; "
+                  f"run 'reposync-lint {self.opts.repoid}' for detail")
 
     def dispatch_on_status(self) -> str:
         assert self.snap
@@ -510,6 +538,7 @@ class Runner:
         self.preflight()
         self.take_lock()
         self.resolve_snapshot()
+        self.note_problems()
         state = self.dispatch_on_status()
         self.resolve_seed(state)
 

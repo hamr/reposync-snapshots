@@ -24,6 +24,7 @@ Two commands:
 |---|---|
 | `reposync-snapshot` | take a snapshot of a repository |
 | `reposync-publish` | push a selected snapshot to a Nexus appliance |
+| `reposync-lint` | report problems in a snapshot tree |
 
 ## Requirements
 
@@ -173,6 +174,8 @@ latest:      …/snapshots/sdr-sle-15-sp6-module-basesystem/latest -> 2026-11-20
 | 3 | `createrepo_c` failed |
 | 4 | Filesystem error, including lock contention |
 | 5 | Snapshot exists in `failed`/`in_progress` state; needs `--retry` or `--force` |
+| 6 | `reposync-publish` only: Nexus refused, or could not be reached |
+| 7 | `reposync-lint` only: problems found |
 
 ## Snapshot states
 
@@ -483,6 +486,64 @@ Or over the API, choosing a path that suits the appliance:
 Then re-run this command.  Nothing has been changed.
 ```
 
+## Checking a tree
+
+```sh
+reposync-lint                 # every repository under the snapshot root
+reposync-lint sdr-sle-15-sp6-module-basesystem
+```
+
+Exit `0` when clean, `7` when it finds something, `1` for a usage error — distinct
+so a cron wrapper can tell a dirty tree from a broken invocation. It needs no dnf
+configuration and no credentials, deliberately: any of those can be the thing that
+is wrong, and requiring them would silence the lint exactly when it is wanted.
+
+```
+sdr-sle-15-sp6-module-basesystem
+  2026-11-18.0     failed, holding 1.2G
+  2026-11-19.0     has a leftover .meta/.seedstate; a run died between recording and checking
+  2026-11-20.1     no longer matches its own rpms.list: 1 missing (e.g. Packages/foo.rpm)
+  2026-11-20.3     in_progress, holding 340M
+  .linkprobe.4821  left by an interrupted run
+  latest           dangles: 2026-11-19.0 does not exist
+
+1 repository checked.  1.5G held by incomplete snapshots.
+```
+
+**Why incomplete snapshots matter, and why they are not dangerous.** They are never
+used as a seed — `newest_complete` only returns complete ones and `--seed` refuses
+anything else — so nothing they contain can leak into a later snapshot. What they do
+is hold disk. A killed run's snapshot hardlinks its seed's packages, so when `--keep`
+later prunes that seed the space is not freed:
+
+```
+A (complete) + B (in_progress, hardlinked): 2.4M
+after pruning A, B still holds the inodes:  2.4M
+```
+
+Retention appears to work and silently does not. That is what the disk column is
+for.
+
+The lint **fixes nothing**. Every finding is either something kept on purpose — a
+failed snapshot is evidence — or wants a decision, so it reports, suggests, and
+stops. Same posture as the [ownership](#why-it-reports-instead-of-fixing) and blob
+store checks.
+
+### The sync says when to run it
+
+Every `reposync-snapshot` run does the checks that cost nothing — a status read per
+snapshot and one directory scan — and points here if anything turns up:
+
+```
+reposync-snapshot: 1 incomplete snapshot and 1 other problem in this repo;
+  run 'reposync-lint sdr-sle-15-sp6-module-basesystem' for detail
+```
+
+It never blocks the sync: a messy tree is a reason to tell someone, not a reason to
+stop mirroring. The snapshot the run is building is excluded, so `--retry` is not
+warned about the thing it is fixing. The expensive checks — intactness and recursive
+ownership, both whole-tree walks — stay out of the sync entirely.
+
 ## Ownership
 
 Snapshots are managed by a team, not one account, so everything the script creates is
@@ -698,8 +759,8 @@ above.
 There are two suites, and they do different jobs. Run both.
 
 ```sh
-pytest                      # unit: 236 cases, the logic in isolation
-tests/smoke.sh              # end-to-end: 151 assertions against the real CLI
+pytest                      # unit: 264 cases, the logic in isolation
+tests/smoke.sh              # end-to-end: 155 assertions against the real CLI
 ```
 
 ### Unit tests
@@ -782,6 +843,7 @@ than reimplementing them.
 ```
 reposync-snapshot            # entry point: take a snapshot
 reposync-publish             # entry point: push one to Nexus
+reposync-lint                # entry point: report problems in a tree
 reposync_snapshot/
     cli.py          # argparse and the usage text
     run.py          # the sync flow: preflight, lock, claim, seed, sync, publish
@@ -795,6 +857,8 @@ reposync_snapshot/
     publish_run.py  # path resolution and error handling for it
     publish.py      # the publish flow: check, diff, create, upload
     nexus.py        # the Nexus client, urllib only
+    lint_cli.py     # argparse and usage for reposync-lint
+    lint.py         # the checks, split by cost: the sync runs the cheap ones
 ```
 
 This was bash until it wasn't. The work is process orchestration, path arithmetic and

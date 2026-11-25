@@ -322,8 +322,19 @@ out=$(run -s "$TODAY.9" "$REPO"); rc=$?
 check "exit 5" 5 "$rc"
 grepped "reports interruption" 'INTERRUPTED' "$out"
 grepped "shows last stage" 'stage: reposync' "$out"
+echo "  (other runs notice it and point at the lint)"
+out=$(run --dry-run "$REPO" 2>&1)
+grepped "notice names the count" '1 incomplete snapshot in this repo' "$out"
+grepped "notice names the lint" "run 'reposync-lint $REPO'" "$out"
+
+echo "  (but --retry is not warned about the thing it is fixing)"
+out=$(run --dry-run --retry -s "$TODAY.9" "$REPO" 2>&1)
+check "no notice about the target itself" "" "$(grep 'incomplete snapshot' <<<"$out")"
+
 out=$(run --retry -s "$TODAY.9" "$REPO"); rc=$?
 check "retry recovers it" 0 "$rc"
+out=$(run --dry-run "$REPO" 2>&1)
+check "notice gone once recovered" "" "$(grep 'incomplete snapshot' <<<"$out")"
 
 #--- 9. force -----------------------------------------------------------------
 echo; echo "9. --force rebuilds a complete snapshot"

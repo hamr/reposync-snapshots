@@ -26,10 +26,15 @@ class OwnershipError(Exception):
     the remediation commands should name.
     """
 
-    def __init__(self, lines: list[str], help_target: Optional[Path] = None):
+    def __init__(self, lines: list[str], help_target: Optional[Path] = None,
+                 offender: Optional[Path] = None):
         super().__init__(lines[0] if lines else "")
         self.lines = lines
         self.help_target = help_target
+        # The specific path at fault, carried separately so a caller that is
+        # already naming the subject -- the lint, in its own column -- can
+        # report it without repeating itself.
+        self.offender = offender
 
 
 def group_gid() -> int:
@@ -120,13 +125,13 @@ def check_ownership(directory: Path, what: str, maxdepth: Optional[int] = None) 
     for path, st in walk_xdev(directory, maxdepth):
         if st.st_gid != gid:
             raise OwnershipError(
-                [f"{what} is not in group '{GROUP}': {path}"], Path(directory)
+                [f"{what} is not in group '{GROUP}': {path}"], Path(directory), path
             )
 
     for path, st in walk_xdev(directory, maxdepth):
         if not st.st_mode & statmod.S_IWGRP:
             raise OwnershipError(
-                [f"{what} is not group-writable: {path}"], Path(directory)
+                [f"{what} is not group-writable: {path}"], Path(directory), path
             )
 
 

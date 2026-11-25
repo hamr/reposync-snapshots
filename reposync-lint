@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+#
+# reposync-lint -- report problems in a snapshot tree.
+#
+# Entry point only.  The package sits beside this file, so running this script puts
+# its directory on sys.path and the import resolves without any path juggling.
+#
+# Read-only, and deliberately independent of the sync tool's preflight: it needs no
+# dnf configuration, no repos.d and no group membership, because any of those can be
+# the thing that is wrong.
+#
+# Requires python3 3.9+ and GNU coreutils (du -sb).
+
+import sys
+
+from reposync_snapshot.lint_cli import main
+
+if __name__ == "__main__":
+    sys.exit(main())
