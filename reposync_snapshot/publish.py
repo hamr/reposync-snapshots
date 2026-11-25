@@ -136,12 +136,31 @@ def check_blob_store(nexus: Nexus, name: str, url: str) -> None:
         )
 
 
+def local_problem(snap: Snapshot) -> Optional[PublishError]:
+    """Why the local copy cannot be published, or None if it can.
+
+    Returns the error rather than raising it, so the caller can decide once
+    whether to fail or to fall back to promoting what Nexus already holds.  The
+    original exit code travels with it: a tree that no longer matches its
+    rpms.list is still a filesystem error, not a state one.
+    """
+    if not snap.path.is_dir():
+        return PublishError(EX_STATE, f"snapshot not found: {snap.path}")
+    try:
+        check_publishable(snap)
+        check_intact(snap)
+    except PublishError as exc:
+        return exc
+    return None
+
+
 def promote_only(
     nexus: Nexus,
     group: str,
     repository: str,
     snap: Snapshot,
     dry_run: bool,
+    lockfile: Path,
     say: Callable[[str], None],
 ) -> int:
     """Move the group with no local snapshot to publish.
@@ -172,10 +191,26 @@ def promote_only(
         print(f"promote:  group {group} -> {repository}")
         return EX_OK
 
-    say(f"no local copy of {snap.snap_id}; promoting {repository} "
-        f"as it stands in Nexus")
-    promote(nexus, group, repository, say)
-    return EX_OK
+    # The same lock a publish takes, so promotions serialise against each other
+    # and against an upload of the same series.  Its directory is gone only if
+    # every snapshot was pruned, in which case there is nothing to serialise
+    # with and nothing to lock against.
+    lock = None
+    if lockfile.parent.is_dir():
+        lock = external.RepoLock(lockfile)
+        try:
+            lock.acquire()
+        except external.LockBusy:
+            raise PublishError(
+                EX_FS, f"another publish is already running (lock: {lockfile})"
+            )
+    try:
+        say(f"promoting {repository} as it stands in Nexus")
+        promote(nexus, group, repository, say)
+        return EX_OK
+    finally:
+        if lock is not None:
+            lock.release()
 
 
 def check_publishable(snap: Snapshot) -> None:
@@ -297,18 +332,25 @@ def publish(
             f"not a usable Nexus repository name: {repository}",
         )
 
-    # A snapshot that is no longer on disk can still be promoted, since
-    # promotion is a Nexus operation and needs nothing local.  Without
-    # --promote there is simply nothing to do, so that stays an error.
-    if not snap.path.is_dir():
-        if not group:
-            raise PublishError(EX_STATE, f"snapshot not found: {snap.path}")
-        return promote_only(nexus, group, repository, snap, dry_run, say)
-
+    # Before the local checks, which walk the whole snapshot: this is one GET,
+    # and the blob store is needed either way, since creating a group names it
+    # too.
     check_blob_store(nexus, NEXUS_BLOB_STORE, creds.url)
 
-    check_publishable(snap)
-    check_intact(snap)
+    # The local checks below exist to protect the *upload*.  Promotion is a
+    # Nexus operation and the local tree is beside the point, so when the copy
+    # on disk cannot be published -- gone, incomplete, or no longer matching
+    # its own rpms.list -- promoting still works and promotes what Nexus has.
+    #
+    # Without this, deleting a damaged snapshot would make promotion start
+    # working, which is a perverse thing to reward.  Without --promote there is
+    # nothing to do either way, so that stays an error.
+    unusable = local_problem(snap)
+    if unusable is not None:
+        if not group:
+            raise unusable
+        say(f"{unusable.message}; promoting what is in Nexus instead")
+        return promote_only(nexus, group, repository, snap, dry_run, lockfile, say)
 
     manifest = local_manifest(snap)
     if not manifest:

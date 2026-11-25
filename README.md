@@ -398,10 +398,14 @@ That last line is the whole rollback story: the older snapshot is already in Nex
 so nothing is uploaded and only the group moves. The group is created on first
 promotion if it does not exist.
 
-**Rolling back is not limited by local retention.** `--keep` prunes old snapshots
-from disk while Nexus keeps the repositories, so the snapshot you want to roll back
-to is often the one that is gone locally. Promotion needs nothing local, so it
-still works, and says so:
+**Promotion does not depend on the local snapshot.** The local checks exist to
+protect the *upload*; promotion is a Nexus operation and the tree on disk is beside
+the point. So `--promote` works when the snapshot has been pruned by `--keep`, and
+equally when the copy on disk is incomplete or no longer matches its own
+`rpms.list`. Without that, deleting a damaged snapshot would make promotion start
+working, which is a perverse thing to reward.
+
+Either way it says what it found before going on:
 
 ```
 $ reposync-publish myrepo -s 2026-11-19.0 --promote
@@ -409,11 +413,17 @@ reposync-publish: no local copy of 2026-11-19.0; promoting myrepo-2026-11-19.0 a
 reposync-publish: group myrepo now serves myrepo-2026-11-19.0
 ```
 
-What is given up is the intactness check — there is no local copy left to compare
-against, so this takes Nexus's word that the repository is complete. It was checked
-when it was published. Without `--promote` a missing snapshot is still an error,
-since there would be nothing to do, and if the repository is in neither place the
-run refuses rather than creating an empty group.
+What is given up is the intactness check — the local copy is gone or untrustworthy,
+so this takes Nexus's word that the repository is complete. It was checked when it
+was published.
+
+Without `--promote` an unusable snapshot is still an error, with the exit code the
+specific problem deserves: `5` for missing or incomplete, `4` for a tree that no
+longer matches its `rpms.list`. If the repository is in neither place the run
+refuses rather than creating a group pointing at nothing.
+
+Promotion takes the same `.publish.lock` as an upload, so promotions serialise
+against each other and against a publish of the same series.
 
 **Exactly one member, always.** A Nexus group resolves a path against its members
 in order and serves the first hit, so several members would merge into a view that
@@ -688,7 +698,7 @@ above.
 There are two suites, and they do different jobs. Run both.
 
 ```sh
-pytest                      # unit: 229 cases, the logic in isolation
+pytest                      # unit: 236 cases, the logic in isolation
 tests/smoke.sh              # end-to-end: 151 assertions against the real CLI
 ```
 

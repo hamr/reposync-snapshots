@@ -484,6 +484,74 @@ def test_a_pruned_snapshot_without_promote_is_still_an_error(snapshot, appliance
     assert "snapshot not found" in caught.value.message
 
 
+@pytest.mark.parametrize("damage", ["incomplete", "rotted"])
+def test_an_unusable_local_copy_can_still_be_promoted(snapshot, appliance, damage):
+    # The local checks protect the upload, not the promotion.  Without this,
+    # deleting a damaged snapshot would make promotion start working, which is a
+    # perverse thing to reward.
+    run_publish(snapshot, appliance)                 # published while it was good
+    if damage == "incomplete":
+        snapshot.set_status("failed")
+    else:
+        (snapshot.path / "Packages" / "foo-1.0-1.x86_64.rpm").unlink()
+
+    assert run_publish(snapshot, appliance, group=GROUP_NAME) == EX_OK
+    assert appliance.state.members_of(GROUP_NAME) == [repo_name_for(REPO, SNAP_ID)]
+
+
+@pytest.mark.parametrize("damage", ["incomplete", "rotted"])
+def test_an_unusable_local_copy_uploads_nothing(snapshot, appliance, damage):
+    run_publish(snapshot, appliance)
+    if damage == "incomplete":
+        snapshot.set_status("failed")
+    else:
+        (snapshot.path / "Packages" / "foo-1.0-1.x86_64.rpm").unlink()
+    before = len(appliance.state.requests)
+    run_publish(snapshot, appliance, group=GROUP_NAME)
+    uploads = [r for r in appliance.state.requests[before:]
+               if r[0] == "PUT" and r[1].startswith("/repository/")]
+    assert uploads == []
+
+
+def test_an_unusable_local_copy_without_promote_keeps_its_own_exit_code(
+    snapshot, appliance
+):
+    # Falling back must not flatten the reasons: a tree that no longer matches
+    # rpms.list is a filesystem error, an incomplete one is a state error.
+    (snapshot.path / "Packages" / "foo-1.0-1.x86_64.rpm").unlink()
+    with pytest.raises(PublishError) as caught:
+        run_publish(snapshot, appliance)
+    assert caught.value.code == EX_FS
+
+    snapshot.set_status("failed")
+    with pytest.raises(PublishError) as caught:
+        run_publish(snapshot, appliance)
+    assert caught.value.code == EX_STATE
+
+
+def test_promote_only_takes_the_publish_lock(snapshot, appliance):
+    run_publish(snapshot, appliance)
+    shutil.rmtree(snapshot.path)
+    held = external.RepoLock(snapshot.repodir / ".publish.lock")
+    held.acquire()
+    try:
+        with pytest.raises(PublishError) as caught:
+            run_publish(snapshot, appliance, group=GROUP_NAME)
+        assert caught.value.code == EX_FS
+        assert "already running" in caught.value.message
+    finally:
+        held.release()
+    # and the group was not moved while the lock was held
+    assert GROUP_NAME not in appliance.state.repositories
+
+
+def test_promote_only_releases_the_lock(snapshot, appliance):
+    run_publish(snapshot, appliance)
+    shutil.rmtree(snapshot.path)
+    run_publish(snapshot, appliance, group=GROUP_NAME)
+    assert run_publish(snapshot, appliance, group=GROUP_NAME) == EX_OK
+
+
 def test_promoting_something_in_neither_place_is_refused(snapshot, appliance):
     shutil.rmtree(snapshot.path)
     with pytest.raises(PublishError) as caught:
