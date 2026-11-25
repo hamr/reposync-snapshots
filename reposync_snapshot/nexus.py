@@ -157,7 +157,7 @@ class Nexus:
 
         Paths come back with a leading slash; it is stripped so they compare
         directly against snapshot-relative paths.  The ids are only needed by
-        --clobber, but they arrive in the same response, so there is nothing to
+        --replace, but they arrive in the same response, so there is nothing to
         save by asking for paths alone.
         """
         found: dict[str, str] = {}
@@ -181,7 +181,7 @@ class Nexus:
     def delete_asset(self, asset_id: str) -> None:
         """Remove one asset.
 
-        Only reached via --clobber.  The write policy is ALLOW_ONCE, so an asset
+        Only reached via --replace.  The write policy is ALLOW_ONCE, so an asset
         cannot be overwritten in place -- replacing one means deleting it first.
         """
         self._request(

@@ -14,7 +14,7 @@ Implements only what reposync-publish touches:
     DELETE /service/rest/v1/assets/<id>             remove one asset
 
 Write policy is modelled too: repositories are created ALLOW_ONCE, so a PUT over an
-existing asset is refused.  Without that the --clobber tests would pass whether or
+existing asset is refused.  Without that the --replace tests would pass whether or
 not the client deleted first, which is the only interesting thing about them.
 """
 
