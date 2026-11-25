@@ -205,13 +205,17 @@ def disk_usage(path: Path) -> str:
     return proc.stdout.decode(errors="replace").split("\t", 1)[0].strip()
 
 
-def tool_version(cmd: Sequence[str]) -> str:
-    """First line of a --version banner, or empty if the tool will not say."""
+def tool_version(cmd: Sequence[str], merge_stderr: bool = True) -> str:
+    """First line of a --version banner, or empty if the tool will not say.
+
+    merge_stderr mirrors which stream the shell kept: `dnf --version 2>/dev/null`
+    discarded it, `createrepo_c --version 2>&1` folded it in.
+    """
     try:
         proc = subprocess.run(
             list(cmd),
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL,
             pass_fds=_pass_fds(),
         )
     except OSError:
