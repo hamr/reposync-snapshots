@@ -26,6 +26,9 @@ from typing import Iterator, Optional
 # offended.  Checking first lets us name the offender instead.
 REPO_NAME_RE = re.compile(r"^[a-zA-Z0-9\-][a-zA-Z0-9_\-.]*$")
 
+# The deployment publishes as admin, so only the URL and token have to be supplied.
+DEFAULT_USER = "admin"
+
 ASSETS_PAGE = "/service/rest/v1/assets"
 RAW_HOSTED = "/service/rest/v1/repositories/raw/hosted"
 REPOSITORIES = "/service/rest/v1/repositories"
@@ -43,22 +46,21 @@ class Credentials:
 
     @classmethod
     def from_environment(cls) -> "Credentials":
-        """NEXUS_URL, NEXUS_USER, and NEXUS_TOKEN or NEXUS_PASSWORD.
+        """NEXUS_URL and NEXUS_TOKEN, with NEXUS_USER defaulting to admin.
 
         Environment rather than a file under $ROOT: that tree is group-writable by
         design, and the documented ownership remediation would widen a secret left
         in it.
+
+        An empty value counts as unset, so `NEXUS_TOKEN= reposync-publish …` fails
+        here rather than reaching the appliance and coming back 401.
         """
         url = os.environ.get("NEXUS_URL", "").strip()
-        user = os.environ.get("NEXUS_USER", "").strip()
-        secret = (os.environ.get("NEXUS_TOKEN")
-                  or os.environ.get("NEXUS_PASSWORD") or "").strip()
-        missing = [
-            name for name, value in
-            [("NEXUS_URL", url), ("NEXUS_USER", user),
-             ("NEXUS_TOKEN or NEXUS_PASSWORD", secret)]
-            if not value
-        ]
+        user = os.environ.get("NEXUS_USER", "").strip() or DEFAULT_USER
+        secret = os.environ.get("NEXUS_TOKEN", "").strip()
+
+        missing = [name for name, value in [("NEXUS_URL", url), ("NEXUS_TOKEN", secret)]
+                   if not value]
         if missing:
             raise NexusError("not set in the environment: " + ", ".join(missing))
         return cls(url=url, user=user, secret=secret)

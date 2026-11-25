@@ -140,6 +140,38 @@ def test_missing_credentials_are_refused(snapshot, appliance, monkeypatch):
     assert "NEXUS_URL" in caught.value.message
 
 
+def test_a_missing_token_is_refused(snapshot, appliance, monkeypatch):
+    monkeypatch.delenv("NEXUS_TOKEN")
+    with pytest.raises(PublishError) as caught:
+        run_publish(snapshot, appliance)
+    assert caught.value.code == EX_USAGE
+    assert "NEXUS_TOKEN" in caught.value.message
+
+
+def test_credentials_are_checked_before_the_snapshot_is_walked(
+    snapshot, appliance, monkeypatch
+):
+    # Both checks that follow walk the whole tree.  On a few thousand packages
+    # that is a noticeable wait to sit through before being told the token was
+    # never set -- so break the snapshot too, and assert it is the credentials
+    # that get reported.
+    monkeypatch.delenv("NEXUS_TOKEN")
+    (snapshot.path / "Packages" / "foo-1.0-1.x86_64.rpm").unlink()
+    with pytest.raises(PublishError) as caught:
+        run_publish(snapshot, appliance)
+    assert "NEXUS_TOKEN" in caught.value.message
+    assert "rpms.list" not in caught.value.message
+
+
+def test_a_bad_repository_name_is_also_caught_before_the_walk(
+    snapshot, appliance
+):
+    (snapshot.path / "Packages" / "foo-1.0-1.x86_64.rpm").unlink()
+    with pytest.raises(PublishError) as caught:
+        run_publish(snapshot, appliance, repository="has space")
+    assert "not a usable Nexus repository name" in caught.value.message
+
+
 #-- the happy path ------------------------------------------------------------
 
 

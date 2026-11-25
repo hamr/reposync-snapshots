@@ -136,8 +136,15 @@ def publish(
     say: Callable[[str], None],
 ) -> int:
     """The whole flow.  Returns an exit code."""
-    check_publishable(snap)
-    check_intact(snap)
+    # Credentials and the repository name are checked before anything touches the
+    # filesystem.  Both checks are free, and the two that follow each walk the whole
+    # snapshot -- on a few thousand packages that is a noticeable wait to sit
+    # through only to be told NEXUS_TOKEN was never set.
+    try:
+        creds = Credentials.from_environment()
+    except NexusError as exc:
+        raise PublishError(EX_USAGE, str(exc))
+    nexus = Nexus(creds)
 
     if not valid_repo_name(repository):
         raise PublishError(
@@ -145,15 +152,12 @@ def publish(
             f"not a usable Nexus repository name: {repository}",
         )
 
+    check_publishable(snap)
+    check_intact(snap)
+
     manifest = local_manifest(snap)
     if not manifest:
         raise PublishError(EX_FS, f"{snap.snap_id} contains no files to publish")
-
-    try:
-        creds = Credentials.from_environment()
-    except NexusError as exc:
-        raise PublishError(EX_USAGE, str(exc))
-    nexus = Nexus(creds)
 
     if dry_run:
         # No lock: a dry run only reads, and must leave nothing behind.

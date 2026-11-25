@@ -39,9 +39,12 @@ Credentials:
   group-writable by design, and the ownership remediation would widen a secret
   left in it.
 
-    NEXUS_URL                      base URL of the appliance
-    NEXUS_USER                     account name
-    NEXUS_TOKEN or NEXUS_PASSWORD  token preferred
+    NEXUS_URL    base URL of the appliance          (required)
+    NEXUS_TOKEN  token for that account              (required)
+    NEXUS_USER   account name                        (default: admin)
+
+  Both required variables are checked before anything else, so a missing token
+  fails immediately rather than after the snapshot has been walked twice.
 
   The account needs write on the repository contents to upload, and create on
   raw hosted repositories, since every publish makes one.  Nothing is ever

@@ -287,17 +287,21 @@ From the environment, never from a file:
 
 ```sh
 export NEXUS_URL=https://nexus.example/
-export NEXUS_USER=admin
-export NEXUS_TOKEN=...            # or NEXUS_PASSWORD
+export NEXUS_TOKEN=...
+export NEXUS_USER=admin           # optional; admin is the default
 ```
+
+`NEXUS_URL` and `NEXUS_TOKEN` are both required and are checked before anything
+else happens — a missing token fails at once rather than after the snapshot has
+been walked twice to check it and build the manifest.
 
 A secrets file under `ROOT` was rejected deliberately: that tree is group-writable by
 design, and the [ownership remediation](#why-it-reports-instead-of-fixing) —
 `find … -xdev -exec chmod g+w {} +` — would widen anything sitting in it. Put the
 variables in a systemd `EnvironmentFile` or a cron wrapper outside the tree.
 
-This deployment uses the `admin` account, which covers everything. Worth recording
-what the tool actually needs, should a narrower account ever be wanted: **write**
+Publishing is done as `admin`, which is why `NEXUS_USER` has that default and
+covers every privilege. Worth recording what the tool actually needs, should a narrower account ever be wanted: **write**
 on the repository contents to upload (`nx-repository-view-…`), and **create** on raw
 hosted repositories (`nx-repository-admin-…`), because repo-per-snapshot means every
 publish makes one. It never deletes a repository or an asset, so nothing beyond
@@ -575,7 +579,7 @@ above.
 There are two suites, and they do different jobs. Run both.
 
 ```sh
-pytest                      # unit: 189 cases, the logic in isolation
+pytest                      # unit: 195 cases, the logic in isolation
 tests/smoke.sh              # end-to-end: 151 assertions against the real CLI
 ```
 
