@@ -174,8 +174,12 @@ def count_rpms(root: Path) -> int:
 def write_rpm_list(root: Path) -> int:
     """Write .meta/rpms.list and return the count.
 
-    Sorted on bytes rather than text so the ordering matches the shell's `LC_ALL=C
-    sort` exactly and two snapshots' lists diff cleanly regardless of locale.
+    Sorted on bytes.  Note this is not what makes the ordering match the shell's
+    `LC_ALL=C sort`: Python's sorted() is codepoint-ordered and UTF-8 preserves
+    codepoint order, so plain sorted() already agrees for any decodable name.  The
+    locale-aware collation LC_ALL=C exists to defeat is a sort(1) concern that never
+    applied here.  fsencode is kept only because it is also right for names holding
+    undecodable bytes, which surrogateescape would otherwise order oddly.
     """
     root = Path(root)
     paths = sorted(_rpms(root), key=os.fsencode)
