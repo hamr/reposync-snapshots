@@ -22,10 +22,13 @@ on disk and is not re-downloaded.
 
 RHEL/SLE-family Linux with GNU coreutils, plus:
 
+- `python3` 3.9 or newer — stdlib only, nothing to install
 - `dnf` with the reposync plugin (`dnf-plugins-core`)
 - `createrepo_c`
-- `flock` (`util-linux`)
-- `awk`
+
+Only four external commands are run: `dnf`, `createrepo_c`, `cp -al` and `du -sb`.
+Locking is `fcntl` and the group database is read through `grp`, so `flock` and
+`getent` are no longer needed.
 
 The snapshot tree must sit on a single filesystem — hardlinks cannot cross devices. It
 does **not** need to share a filesystem with the project root, since snapshots only
@@ -260,12 +263,12 @@ diff snapshots/$repo/2026-11-20.0/.meta/rpms.list \
 
 Snapshots are managed by a team, not one account, so everything the script creates is
 group-owned and group-writable. Without that, only whoever ran the first sync could
-take the next snapshot, prune, or move `latest`. Two constants at the top of the script
-govern it:
+take the next snapshot, prune, or move `latest`. Two constants in
+`reposync_snapshot/__init__.py` govern it:
 
-```bash
-: "${GROUP:=csgdev}"
-: "${UMASK:=0002}"
+```python
+GROUP = os.environ.get("GROUP") or "csgdev"
+UMASK = os.environ.get("UMASK") or "0002"
 ```
 
 `0002` gives directories `0775` and files `0664` — writable by the group, still
@@ -472,7 +475,7 @@ There are two suites, and they do different jobs. Run both.
 
 ```sh
 pytest                      # unit: 138 cases, the logic in isolation
-tests/smoke.sh              # end-to-end: 148 assertions against the real CLI
+tests/smoke.sh              # end-to-end: 151 assertions against the real CLI
 ```
 
 ### Unit tests
@@ -501,7 +504,7 @@ has only one.
 ### End-to-end tests
 
 ```sh
-tests/smoke.sh                                 # mocked dnf / createrepo_c / flock / getent
+tests/smoke.sh                                 # mocked dnf and createrepo_c
 KEEP_LAB=1 tests/smoke.sh                      # leave the scratch tree behind to poke at
 SCRIPT=/path/to/implementation tests/smoke.sh  # test something other than ../reposync-snapshot
 ```
@@ -527,39 +530,44 @@ that the first is prevented and the second is detected, and in the detection cas
 checks that the seed's bytes really did change — the test proves the hazard, not just
 the plumbing.
 
-What it does **not** cover still needs a real dnf. The mock `flock` is a no-op (real
-`flock` semantics were verified separately with an `fcntl`-based shim), and
-`check_hardlinkable`'s refusal path is unexercised, since tripping
-`fs.protected_hardlinks` needs a seed owned by a different user that an unprivileged
-test cannot stage. The in-place rewrite is modelled on the librepo source rather than
-observed, so the first real sync is still worth watching. Treat a green suite as "the
-control flow is intact", not "it works against a real repository".
+Locking is tested for real. `tests/holdlock.py` takes an actual `flock` and holds it,
+including the case that matters most: a child that inherited the descriptor keeps the
+lock after its parent exits, which is what stops a second run joining one that was
+SIGKILLed. There is no `flock` mock to make that vacuous any more.
 
-### A port to Python is in progress
+What it does **not** cover still needs a real dnf. `check_hardlinkable`'s refusal
+path is unexercised, since tripping `fs.protected_hardlinks` needs a seed owned by a
+different user that an unprivileged test cannot stage. The in-place rewrite is
+modelled on the librepo source rather than observed, so the first real sync is still
+worth watching. Treat a green suite as "the control flow is intact", not "it works
+against a real repository".
 
-Two implementations are in the tree at once:
+### Layout
 
-| | |
-|---|---|
-| `reposync-snapshot` | bash, the shipped tool, 148/148 |
-| `reposync-snapshot.py` + `reposync_snapshot/` | Python, 145/148 |
+```
+reposync-snapshot            # entry point
+reposync_snapshot/
+    cli.py          # argparse and the usage text
+    run.py          # the linear flow: preflight, lock, claim, seed, sync, publish
+    snapshot.py     # ids, sequencing, status, run.env, rpms.list
+    ownership.py    # group, umask, setgid, the checks on what already exists
+    verify.py       # repomd/primary parsing, seed verification, mutation detection
+    repos.py        # repos.d scanning, dnf.conf reading
+    external.py     # dnf/createrepo_c/cp/du, and the lock
+    report.py       # the already-complete and failed reports
+```
 
-The bash script stays the entry point until the Python one is green, so there is no
-window where the tool is broken. The three outstanding failures are all one known
-cause: `MOCK_FLOCK_BUSY` cannot intercept `fcntl.flock`, because the Python version
-has no `flock` binary to put on `PATH`. That test is reworked into real lock
-contention when the entry points swap.
+This was bash until it wasn't. The work is process orchestration, path arithmetic and
+status files, which bash is good at, and it needed nothing beyond the base system.
+What ended that was seed verification needing to parse `primary.xml`: `python3`
+became a hard runtime dependency, and the argument for staying was spent. Multi-repo
+support is next and is markedly cleaner in Python, so porting first meant building it
+once.
 
-It was bash deliberately — the work is process orchestration, path arithmetic and
-status files. What ended that was seed verification needing to parse `primary.xml`,
-which made `python3` a hard runtime dependency and so spent the argument for staying.
-Multi-repo support is next and is markedly cleaner in Python, so porting first means
-building it once.
-
-The CLI, the `.meta/status` semantics and the on-disk layout are the contract, and
-the port preserves all three — `run.env` deliberately stays `key=value` rather than
-becoming JSON, because changing it would break both the on-disk contract and every
-assertion in the end-to-end suite, turning a verifiable rewrite into an unverifiable
-one. Still on the list afterwards: JSON manifests, parallel repo syncs with
-aggregated status, retention by age as well as count. (Diffing two snapshots' package
-sets was on this list; `.meta/rpms.list` made it a `diff`.)
+The CLI, the `.meta/status` semantics and the on-disk layout were the contract
+through the port, and all three are unchanged — `run.env` deliberately stayed
+`key=value` rather than becoming JSON, since changing it would have broken both the
+on-disk contract and every assertion in the end-to-end suite, turning a verifiable
+rewrite into an unverifiable one. Still on the list: JSON manifests, parallel repo
+syncs with aggregated status, retention by age as well as count. (Diffing two
+snapshots' package sets was on this list; `.meta/rpms.list` made it a `diff`.)

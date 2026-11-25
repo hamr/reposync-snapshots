@@ -57,7 +57,7 @@ Options:
 
 Ownership:
   Everything created is group-owned by '{GROUP}' and group-writable (umask {UMASK}),
-  set by the GROUP and UMASK constants at the top of this script.  Existing files
+  set by GROUP and UMASK in reposync_snapshot/__init__.py.  Existing files
   are never modified: if the tree is in the wrong group, the run stops and prints
   the commands to fix it.
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Smoke test for reposync-snapshot, using mocked dnf / createrepo_c / flock / getent.
+# Smoke test for reposync-snapshot, using mocked dnf and createrepo_c.
 #
 #   tests/smoke.sh                  # test ../reposync-snapshot
 #   SCRIPT=/path/to/it tests/smoke.sh
@@ -26,12 +26,13 @@
 #                     thing open_target_file()'s O_TRUNC does to a hardlink, which
 #                     must be detected
 #
+# Locking is tested for real, via tests/holdlock.py -- there is no flock mock, and
+# no getent mock either, since the group database is read through grp directly.
+#
 # NOT covered -- needs a real dnf on Linux:
 #   * the in-place rewrite is modelled on the librepo source, not observed
 #   * check_hardlinkable's refusal path: tripping fs.protected_hardlinks needs a seed
 #     owned by another user, which an unprivileged test cannot stage
-# The mock flock is a no-op, so lock contention here only checks the error path;
-# real flock semantics were verified separately with an fcntl-based shim.
 #
 # GROUP is forced to one the test user is actually in, so the ownership checks can run
 # unprivileged on any host.  $GROUP2, when the user belongs to a second group, is used
@@ -76,12 +77,6 @@ baseurl=https://example.invalid/desktop
 EOF
 
 #--- mocks --------------------------------------------------------------------
-
-cat >"$BIN/flock" <<'EOF'
-#!/usr/bin/env bash
-[[ -n ${MOCK_FLOCK_BUSY:-} ]] && exit 1
-exit 0
-EOF
 
 cat >"$BIN/dnf" <<'EOF'
 #!/usr/bin/env bash
@@ -168,16 +163,6 @@ if (( meta )); then
   emit_repodata "$dl/repodata"
 fi
 exit 0
-EOF
-
-cat >"$BIN/getent" <<'EOF'
-#!/usr/bin/env bash
-# Only 'group NAME' is ever asked for.  Answering from id -nG keeps this mock from
-# disagreeing with the membership check the script makes right after it, and means
-# it needs no knowledge of the host's group database (macOS has no getent at all).
-[[ $1 == group ]] || exit 2
-for g in $(id -nG); do [[ $g == "$2" ]] && { printf '%s:x:0:\n' "$2"; exit 0; }; done
-exit 2
 EOF
 
 cat >"$BIN/createrepo_c" <<'EOF'
@@ -365,10 +350,41 @@ out=$(run --retry --force "$REPO" 2>&1); grepped "retry+force rejected" 'mutuall
 out=$(run --conf /nonexistent "$REPO" 2>&1); grepped "missing conf rejected" 'dnf config not found' "$out"
 
 #--- 12. concurrency ----------------------------------------------------------
+# Real locks, not a mock.  The previous version put a fake `flock` on PATH that
+# returned failure on demand, which tested the error message and nothing else.
 echo; echo "12. lock contention"
-out=$(MOCK_FLOCK_BUSY=1 run "$REPO" 2>&1); rc=$?
+
+HOLDER=$(dirname -- "${BASH_SOURCE[0]}")/holdlock.py
+hold() {  # hold LOCKFILE [--orphan] -> background pid, once the lock is taken
+  local fifo=$LAB/held.$$
+  rm -f "$fifo"; mkfifo "$fifo"
+  python3 "$HOLDER" "$@" >"$fifo" 2>/dev/null &
+  local pid=$!
+  read -r _ <"$fifo"      # blocks until the holder reports "locked"
+  rm -f "$fifo"
+  echo "$pid"
+}
+
+holder=$(hold "$S/.lock")
+out=$(run "$REPO" 2>&1); rc=$?
 check "exit 4" 4 "$rc"
 grepped "names the busy repo" "already syncing $REPO" "$out"
+kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+out=$(run -q "$REPO" 2>&1)
+check "and succeeds once the lock is released" 0 "$?"
+
+echo "  (an orphaned child keeps the lock after its parent exits)"
+# The lock lives on the open file description, so a dnf orphaned by SIGKILL still
+# holds it.  Python closes inherited descriptors by default, which would silently
+# let a second run join a dying one -- no test would fail, two runs would just
+# write into the same snapshot.
+hold "$S/.lock" --orphan >/dev/null
+out=$(run "$REPO" 2>&1); rc=$?
+check "still exit 4 with only the orphan alive" 4 "$rc"
+pkill -f "sleep 30" 2>/dev/null; sleep 0.2
+out=$(run -q "$REPO" 2>&1)
+check "released when the orphan dies" 0 "$?"
+
 checkf "lock is per repo" "$S/.lock"
 checkno "not per snapshot tree" "$ROOT/snapshots/.lock"
 
@@ -385,6 +401,9 @@ out=$(run --dry-run "$REPO2"); grepped "sequence unaffected by the lock file" \
 #--- 13. configurable snapshot root -------------------------------------------
 echo; echo "13. --snapshot-root on a separate tree"
 ALT=$LAB/elsewhere/snaps
+# Compare the whole set before and after rather than naming a specific id: which
+# number comes next depends on how many snapshots earlier sections happened to make.
+before=$(ls -d "$S"/*.* 2>/dev/null | sort)
 out=$("$SCRIPT" --root "$ROOT" --snapshot-root "$ALT" -q "$REPO" 2>&1); rc=$?
 check "exit 0" 0 "$rc"
 checkf "snapshot created under alt root" "$ALT/$REPO/$TODAY.0/repodata/repomd.xml"
@@ -392,7 +411,7 @@ check "status complete" complete "$(cat "$ALT/$REPO/$TODAY.0/.meta/status" 2>/de
 checkf "latest under alt root" "$ALT/$REPO/latest"
 checkf "lock lives with the repo" "$ALT/$REPO/.lock"
 checkno "no tree-level lock" "$ALT/.lock"
-checkno "nothing new under default root" "$S/$TODAY.11"
+check "nothing new under default root" "$before" "$(ls -d "$S"/*.* 2>/dev/null | sort)"
 echo "  (second run seeds within the alt root)"
 out=$("$SCRIPT" --root "$ROOT" --snapshot-root "$ALT" -q "$REPO" 2>&1); rc=$?
 check "exit 0" 0 "$rc"
