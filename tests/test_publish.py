@@ -16,6 +16,7 @@ from reposync_snapshot.publish import (
     build_plan,
     check_intact,
     check_publishable,
+    group_name_for,
     local_manifest,
     publish,
     repo_name_for,
@@ -60,6 +61,7 @@ def run_publish(snap, appliance, **kw):
         repository=repo_name_for(REPO, SNAP_ID),
         nexus_url=None,
         replace=False,
+        group=None,
         dry_run=False,
         lockfile=snap.repodir / ".publish.lock",
         say=lambda _m: None,
@@ -370,6 +372,95 @@ def test_dry_run_reports_what_would_be_replaced(snapshot, appliance, capsys):
     out = capsys.readouterr().out
     assert "upload:   6" in out
     assert "replace:  6 existing asset(s) removed first" in out
+
+
+#-- --promote -----------------------------------------------------------------
+
+GROUP_NAME = REPO          # the repo name without the appended snapshot id
+
+
+def test_group_name_is_the_repo_without_the_snapshot_id():
+    assert group_name_for(REPO) == GROUP_NAME
+    assert repo_name_for(REPO, SNAP_ID).startswith(group_name_for(REPO) + "-")
+
+
+def test_publishing_alone_does_not_touch_any_group(snapshot, appliance):
+    run_publish(snapshot, appliance)
+    assert GROUP_NAME not in appliance.state.repositories
+
+
+def test_promote_creates_the_group_pointing_at_the_snapshot(snapshot, appliance):
+    assert run_publish(snapshot, appliance, group=GROUP_NAME) == EX_OK
+    assert appliance.state.members_of(GROUP_NAME) == [repo_name_for(REPO, SNAP_ID)]
+
+
+def test_a_group_has_exactly_one_member(snapshot, appliance):
+    # Several members would merge, first match winning per path, which is no
+    # snapshot in particular.  One member is what makes it a pointer.
+    run_publish(snapshot, appliance, group=GROUP_NAME)
+    assert len(appliance.state.members_of(GROUP_NAME)) == 1
+
+
+def test_promote_repoints_an_existing_group(snapshot, appliance):
+    appliance.state.add_repository("something-older")
+    appliance.state.add_group(GROUP_NAME, ["something-older"])
+    run_publish(snapshot, appliance, group=GROUP_NAME)
+    assert appliance.state.members_of(GROUP_NAME) == [repo_name_for(REPO, SNAP_ID)]
+
+
+def test_promoting_what_is_already_current_writes_nothing(snapshot, appliance):
+    run_publish(snapshot, appliance, group=GROUP_NAME)
+    before = len(appliance.state.requests)
+    run_publish(snapshot, appliance, group=GROUP_NAME)
+    writes = [r for r in appliance.state.requests[before:] if r[0] in ("PUT", "POST")]
+    assert writes == []
+
+
+def test_promoting_an_older_published_snapshot_rolls_back(snapshot, appliance):
+    # The rollback path.  The older snapshot must already be fully published --
+    # that is what makes the re-run upload nothing and merely move the group.
+    older = repo_name_for(REPO, "2026-11-19.0")
+    run_publish(snapshot, appliance, repository=older)        # published earlier
+    run_publish(snapshot, appliance, group=GROUP_NAME)        # then the newer one
+    assert appliance.state.members_of(GROUP_NAME) == [repo_name_for(REPO, SNAP_ID)]
+
+    before = len(appliance.state.requests)
+    assert run_publish(snapshot, appliance, repository=older,
+                       group=GROUP_NAME) == EX_OK
+    assert appliance.state.members_of(GROUP_NAME) == [older]
+    uploads = [r for r in appliance.state.requests[before:]
+               if r[0] == "PUT" and r[1].startswith("/repository/")]
+    assert uploads == []
+
+
+def test_a_failed_upload_leaves_the_group_where_it_was(snapshot, appliance):
+    # A group must never point at a repository that is not fully there.
+    appliance.state.add_repository("previous")
+    appliance.state.add_group(GROUP_NAME, ["previous"])
+    appliance.state.fail_upload_number = 2
+    with pytest.raises(PublishError):
+        run_publish(snapshot, appliance, group=GROUP_NAME)
+    assert appliance.state.members_of(GROUP_NAME) == ["previous"]
+
+
+def test_promote_refuses_if_the_name_is_taken_by_a_hosted_repository(
+    snapshot, appliance
+):
+    appliance.state.add_repository(GROUP_NAME)        # not a group
+    with pytest.raises(PublishError) as caught:
+        run_publish(snapshot, appliance, group=GROUP_NAME)
+    assert "not a group" in caught.value.message
+
+
+def test_dry_run_reports_the_promotion_without_making_it(snapshot, appliance, capsys):
+    run_publish(snapshot, appliance, group=GROUP_NAME, dry_run=True)
+    assert f"promote:  group {GROUP_NAME} ->" in capsys.readouterr().out
+    assert GROUP_NAME not in appliance.state.repositories
+
+
+def test_dry_run_says_no_when_not_promoting(snapshot, appliance, capsys):
+    run_publish(snapshot, appliance, dry_run=True)
+    assert "promote:  no" in capsys.readouterr().out
 
 
 #-- planning and dry run ------------------------------------------------------

@@ -20,13 +20,18 @@ Usage: {prog} [options] REPOID
 
 Publish one complete snapshot to a Nexus raw repository, one repository per
 snapshot, named REPOID-SNAPSHOT by default and created in the nersc-sdr blob
-store.
+store.  Publishing alone does not make a snapshot current; --promote does.
 
 Options:
   -s, --snapshot ID   snapshot to publish (required; there is no default)
       --repo-name NAME
                       Nexus repository to use instead of the derived name
       --nexus-url URL base URL of the appliance; overrides NEXUS_URL
+      --promote       point the group at this snapshot once it is published.
+                      The group is named after the repo without the snapshot id,
+                      so clients keep one baseurl and it resolves elsewhere.
+                      Promoting an older snapshot that is already published
+                      uploads nothing and rolls back.
       --replace       re-upload every file, deleting any that is already there.
                       For a repository left doubtful by an interrupted publish;
                       an ordinary re-run only uploads what is missing.
@@ -84,6 +89,7 @@ class PublishOptions:
     repo_name: Optional[str] = None
     nexus_url: Optional[str] = None
     replace: bool = False
+    promote: bool = False
     root: Optional[str] = None
     snapshot_root: Optional[str] = None
     dry_run: bool = False
@@ -103,6 +109,7 @@ def _build_parser(prog: str) -> _Parser:
     p.add_argument("--repo-name", dest="repo_name", metavar="NAME")
     p.add_argument("--nexus-url", dest="nexus_url", metavar="URL")
     p.add_argument("--replace", action="store_true")
+    p.add_argument("--promote", action="store_true")
     p.add_argument("-r", "--root", metavar="DIR")
     p.add_argument("--snapshot-root", dest="snapshot_root", metavar="DIR")
     p.add_argument("-n", "--dry-run", dest="dry_run", action="store_true")
@@ -149,6 +156,7 @@ def parse_args(argv: list[str], prog: str) -> PublishOptions:
         repo_name=ns.repo_name,
         nexus_url=ns.nexus_url,
         replace=ns.replace,
+        promote=ns.promote,
         root=ns.root,
         snapshot_root=ns.snapshot_root,
         dry_run=ns.dry_run,

@@ -31,6 +31,7 @@ REPO_NAME_RE = re.compile(r"^[a-zA-Z0-9\-][a-zA-Z0-9_\-.]*$")
 ASSETS_PAGE = "/service/rest/v1/assets"
 BLOBSTORES = "/service/rest/v1/blobstores"
 RAW_HOSTED = "/service/rest/v1/repositories/raw/hosted"
+RAW_GROUP = "/service/rest/v1/repositories/raw/group"
 REPOSITORIES = "/service/rest/v1/repositories"
 
 
@@ -150,6 +151,43 @@ class Nexus:
             },
         }).encode()
         self._request("POST", RAW_HOSTED, data=body, length=len(body),
+                      content_type="application/json").close()
+
+    def group_members(self, name: str) -> Optional[list[str]]:
+        """A group's members, or None if there is no such group.
+
+        Used to report what a group pointed at before it was moved, and to avoid
+        a pointless write when it already points where it should.
+        """
+        for repo in self._get_json(REPOSITORIES):
+            if repo.get("name") == name:
+                if repo.get("type") != "group":
+                    raise NexusError(
+                        f"'{name}' exists but is a {repo.get('type')} repository, "
+                        f"not a group"
+                    )
+                return list(repo.get("group", {}).get("memberNames", []))
+        return None
+
+    def point_group(self, name: str, member: str, create: bool) -> None:
+        """Make the group serve exactly one member.
+
+        Exactly one on purpose.  A group resolves a path against its members in
+        order and returns the first hit, so several members would merge into a
+        view that is no snapshot in particular.  One member makes the group a
+        pointer, and moving it is this single call.
+        """
+        body = json.dumps({
+            "name": name,
+            "online": True,
+            "storage": {
+                "blobStoreName": NEXUS_BLOB_STORE,
+                "strictContentTypeValidation": False,
+            },
+            "group": {"memberNames": [member]},
+        }).encode()
+        method, path = ("POST", RAW_GROUP) if create else ("PUT", f"{RAW_GROUP}/{name}")
+        self._request(method, path, data=body, length=len(body),
                       content_type="application/json").close()
 
     def asset_ids(self, repository: str) -> dict[str, str]:

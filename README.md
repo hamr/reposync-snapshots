@@ -363,6 +363,7 @@ by name, but deleting from it is not this tool's job.
 | `--repo-name NAME` | Use this Nexus repository instead of the derived name. |
 | `--nexus-url URL` | Base URL of the appliance; overrides `NEXUS_URL`. |
 | `--replace` | Re-upload every file, deleting any already present. See below. |
+| `--promote` | Point the group at this snapshot once it is published. See below. |
 | `-r, --root DIR`, `--snapshot-root DIR` | As `reposync-snapshot`. |
 | `-n, --dry-run` | Report what would be created and uploaded; change nothing. |
 | `-q, --quiet` | Only report problems. |
@@ -370,6 +371,42 @@ by name, but deleting from it is not this tool's job.
 Exit codes extend the sync tool's rather than reinterpreting them: `1` usage or
 preflight, `4` filesystem including a snapshot that no longer matches its
 `rpms.list`, `5` snapshot not `complete`, and `6` for Nexus or transport errors.
+
+### Making a snapshot current
+
+Publishing puts a snapshot in Nexus. It does **not** make it current — `--promote`
+does. Keeping those apart means a snapshot can be staged and tested where clients
+cannot see it yet.
+
+Each series gets one **group repository**, named after the repo without the
+appended snapshot id. So snapshots live in dated repositories and clients point at
+the plain name forever:
+
+```
+myrepo-2026-11-19.0   ─┐
+myrepo-2026-11-20.1    ├─ group 'myrepo' serves exactly one of these
+myrepo-2026-11-24.0   ─┘
+```
+
+```sh
+reposync-publish myrepo -s 2026-11-20.1              # uploaded, not current
+reposync-publish myrepo -s 2026-11-20.1 --promote    # now current
+reposync-publish myrepo -s 2026-11-19.0 --promote    # rolled back
+```
+
+That last line is the whole rollback story: the older snapshot is already in Nexus,
+so nothing is uploaded and only the group moves. The group is created on first
+promotion if it does not exist.
+
+**Exactly one member, always.** A Nexus group resolves a path against its members
+in order and serves the first hit, so several members would merge into a view that
+is no snapshot in particular. One member is what makes it a pointer rather than a
+blend.
+
+The group is moved **last**, only after the upload has succeeded, so it never comes
+to point at a repository that is not fully there. If the name is already taken by a
+hosted repository rather than a group, the run refuses and says so rather than
+trying to convert it.
 
 ### When a re-run is not enough
 
@@ -418,13 +455,6 @@ Or over the API, choosing a path that suits the appliance:
 
 Then re-run this command.  Nothing has been changed.
 ```
-
-### Not yet built
-
-A **group repository** giving a generically-named pointer at whichever snapshot is
-current — the mechanism is a raw group whose `memberNames` is the one snapshot
-repository, so repointing is a single API call and clients never change their
-`baseurl`. The group must also be raw.
 
 ## Ownership
 
@@ -641,7 +671,7 @@ above.
 There are two suites, and they do different jobs. Run both.
 
 ```sh
-pytest                      # unit: 213 cases, the logic in isolation
+pytest                      # unit: 224 cases, the logic in isolation
 tests/smoke.sh              # end-to-end: 151 assertions against the real CLI
 ```
 

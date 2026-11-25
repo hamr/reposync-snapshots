@@ -46,6 +46,40 @@ def repo_name_for(repoid: str, snap_id: str) -> str:
     return f"{repoid}-{snap_id}"
 
 
+def group_name_for(repoid: str) -> str:
+    """The snapshot repository name without the appended id.
+
+    So snapshots live in sdr-basesystem-2026-11-20.1 and clients point at plain
+    sdr-basesystem, which is the group.  The baseurl never changes; what it
+    resolves to does.
+    """
+    return repoid
+
+
+def promote(
+    nexus: Nexus, group: str, member: str, say: Callable[[str], None]
+) -> None:
+    """Point the group at one snapshot repository, creating it if absent."""
+    try:
+        current = nexus.group_members(group)
+    except NexusError as exc:
+        raise PublishError(EX_NEXUS, str(exc))
+
+    if current == [member]:
+        say(f"group {group} already serves {member}")
+        return
+
+    try:
+        nexus.point_group(group, member, create=current is None)
+    except NexusError as exc:
+        raise PublishError(EX_NEXUS, str(exc))
+
+    if current is None:
+        say(f"created group {group}, serving {member}")
+    else:
+        say(f"group {group} now serves {member} (was {', '.join(current) or 'empty'})")
+
+
 def local_manifest(snap: Snapshot) -> list[str]:
     """Every file to publish, snapshot-relative, sorted for a stable report.
 
@@ -199,6 +233,7 @@ def publish(
     repository: str,
     nexus_url: Optional[str],
     replace: bool,
+    group: Optional[str],
     dry_run: bool,
     lockfile: Path,
     say: Callable[[str], None],
@@ -243,6 +278,7 @@ def publish(
         print(f"upload:   {len(plan.upload)}")
         print(f"replace:  {len(plan.to_delete)} existing asset(s) removed first")
         print(f"skip:     {plan.already} already present")
+        print(f"promote:  {f'group {group} -> {plan.repository}' if group else 'no'}")
         return EX_OK
 
     # A lock of its own, so two publishes cannot collide while publishing still
@@ -262,9 +298,15 @@ def publish(
         except NexusError as exc:
             raise PublishError(EX_NEXUS, str(exc))
 
+        # Note this does not return early even when there is nothing to upload:
+        # promotion still has to happen.  That is what makes a rollback work --
+        # promoting an older snapshot that is already in Nexus uploads nothing
+        # and moves the group.
         if not plan.create and not plan.upload:
             say(f"{plan.repository} is already complete "
-                f"({plan.already} files); nothing to do")
+                f"({plan.already} files); nothing to upload")
+            if group:
+                promote(nexus, group, plan.repository, say)
             return EX_OK
 
         try:
@@ -277,6 +319,11 @@ def publish(
             f"({len(plan.upload)} uploaded, {len(plan.to_delete)} replaced, "
             f"{plan.already} already present)"
         )
+
+        # Last, and only once the upload succeeded: a group must never be moved
+        # to point at a repository that is not fully there.
+        if group:
+            promote(nexus, group, plan.repository, say)
         return EX_OK
     finally:
         lock.release()

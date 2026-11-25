@@ -9,6 +9,8 @@ Implements only what reposync-publish touches:
     GET  /service/rest/v1/blobstores                list blob stores
     GET  /service/rest/v1/repositories              list repositories
     POST /service/rest/v1/repositories/raw/hosted   create one
+    POST /service/rest/v1/repositories/raw/group    create a group
+    PUT  /service/rest/v1/repositories/raw/group/<n> repoint one
     GET  /service/rest/v1/assets?repository=&...    list assets, paginated
     PUT  /repository/<repo>/<path>                  upload one file
     DELETE /service/rest/v1/assets/<id>             remove one asset
@@ -44,6 +46,15 @@ class FakeNexusState:
         self.fail_upload_number: int = 0
         self.fail_upload_status: int = 500
         self._uploads = 0
+
+    def add_group(self, name: str, members: list) -> None:
+        self.repositories[name] = {
+            "name": name, "format": "raw", "type": "group",
+            "group": {"memberNames": list(members)},
+        }
+
+    def members_of(self, name: str) -> list:
+        return self.repositories[name]["group"]["memberNames"]
 
     def add_repository(self, name: str, blob_store: str = "default") -> None:
         self.repositories[name] = {
@@ -153,12 +164,34 @@ class _Handler(BaseHTTPRequestHandler):
                 name, body.get("storage", {}).get("blobStoreName", ""))
             return self._send(201)
 
+        if self.path == "/service/rest/v1/repositories/raw/group":
+            name = body.get("name", "")
+            if name in self.state.repositories:
+                return self._send(400, {"message": "repository already exists"})
+            self.state.add_group(name, body.get("group", {}).get("memberNames", []))
+            return self._send(201)
+
         return self._send(404, {"message": "not found"})
 
     def do_PUT(self):
         self.state.requests.append(("PUT", self.path))
         if not self._authorised():
             return self._send(401, {"message": "unauthorised"})
+
+        group_prefix = "/service/rest/v1/repositories/raw/group/"
+        if self.path.startswith(group_prefix):
+            name = urllib.parse.unquote(self.path[len(group_prefix):])
+            if name not in self.state.repositories:
+                return self._send(404, {"message": "no such repository"})
+            length = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            members = body.get("group", {}).get("memberNames", [])
+            for member in members:
+                if member not in self.state.repositories:
+                    return self._send(400, {"message":
+                        f"Member repository does not exist: {member}"})
+            self.state.repositories[name]["group"]["memberNames"] = list(members)
+            return self._send(204)
 
         if not self.path.startswith("/repository/"):
             return self._send(404, {"message": "not found"})

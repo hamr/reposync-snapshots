@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import EX_FS, EX_NEXUS, EX_STATE, EX_USAGE
 from .nexus import NexusError
-from .publish import PublishError, publish, repo_name_for
+from .publish import PublishError, group_name_for, publish, repo_name_for
 from .publish_cli import PublishOptions
 from .snapshot import Snapshot, abspath, is_snap_id
 
@@ -50,6 +50,7 @@ def run(opts: PublishOptions, prog: str) -> int:
             repository=repository,
             nexus_url=opts.nexus_url,
             replace=opts.replace,
+            group=group_name_for(opts.repoid) if opts.promote else None,
             dry_run=opts.dry_run,
             lockfile=repodir / ".publish.lock",
             say=say,
