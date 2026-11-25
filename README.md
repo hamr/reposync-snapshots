@@ -18,6 +18,13 @@ Each snapshot is a complete, standalone repository you can point dnf at. Unchang
 packages are hardlinked from the previous snapshot, so a snapshot costs only its delta
 on disk and is not re-downloaded.
 
+Two commands:
+
+| | |
+|---|---|
+| `reposync-snapshot` | take a snapshot of a repository |
+| `reposync-publish` | push a selected snapshot to a Nexus appliance |
+
 ## Requirements
 
 RHEL/SLE-family Linux with GNU coreutils, plus:
@@ -259,6 +266,105 @@ diff snapshots/$repo/2026-11-20.0/.meta/rpms.list \
      snapshots/$repo/2026-11-21.0/.meta/rpms.list
 ```
 
+## Publishing to Nexus
+
+Some snapshots — not all — need to reach a Sonatype Nexus appliance. That is
+`reposync-publish`, a **separate command**, because it acts on a snapshot that
+already exists, possibly days later and after testing:
+
+```sh
+reposync-publish sdr-sle-15-sp6-module-basesystem -s 2026-11-20.1
+```
+
+One Nexus repository per snapshot, named `REPOID-SNAPSHOT` by default — above, that
+is `sdr-sle-15-sp6-module-basesystem-2026-11-20.1`. `-s` is required; there is no
+default, because only selected snapshots are published and an accidental publish is
+the failure worth preventing.
+
+### Credentials
+
+From the environment, never from a file:
+
+```sh
+export NEXUS_URL=https://nexus.example/
+export NEXUS_USER=svc-reposync
+export NEXUS_TOKEN=...            # or NEXUS_PASSWORD
+```
+
+A secrets file under `ROOT` was rejected deliberately: that tree is group-writable by
+design, and the [ownership remediation](#why-it-reports-instead-of-fixing) —
+`find … -xdev -exec chmod g+w {} +` — would widen anything sitting in it. Put the
+variables in a systemd `EnvironmentFile` or a cron wrapper outside the tree.
+
+Creating a repository needs **`nx-repository-admin`** on that account. Uploading
+alone does not, so if that grant is unacceptable for an unattended credential, have
+an admin pre-create the repositories and the tool will use them.
+
+### Why raw and not yum
+
+A **raw** repository serves back exactly the bytes we PUT, so the Nexus copy is
+byte-identical to the local snapshot — our generated `repodata/` included. A **yum
+hosted** repository regenerates its own metadata from whatever you upload, which adds
+a third generation to the chain (upstream → our `createrepo_c` → Nexus) and makes
+*"is Nexus the same as snapshot 2026-11-20.1?"* unanswerable by comparison.
+
+The condition that would flip this is **filtering**. Publishing a subset with raw
+means regenerating `repodata/` for that subset, losing the byte-identity that was the
+reason to pick raw; yum rebuilds metadata to match whatever was uploaded, so filtering
+comes free. If filtering is ever needed, yum becomes the better choice.
+
+Worth knowing before much accumulates: **a Nexus group cannot mix recipes.** A raw
+group takes raw members only, so switching later means republishing anything already
+there.
+
+### What it does
+
+| | |
+|---|---|
+| Refuses anything not `complete` | a failed or interrupted snapshot is not publishable |
+| Checks the tree against `.meta/rpms.list` | catches a snapshot that changed after it completed, before that gets copied into Nexus — costs a walk, no hashing |
+| Takes `snapshots/<repoid>/.publish.lock` | its own lock, so two publishes cannot collide and publishing never blocks a sync |
+| Asks Nexus what it already holds | no local record to drift; an interrupted upload resumes and a finished one is a no-op |
+| Creates the repository if absent | then uploads only what is missing |
+
+`.meta/` is **not** published by default — it is this tool's bookkeeping rather than
+repository content. `--with-meta` includes it, which also carries
+`upstream-repodata/` across, so a consumer can check provenance against upstream's
+*signed* `repomd.xml`.
+
+An asset in Nexus that is not in the snapshot is left alone. The repository is ours
+by name, but deleting from it is not this tool's job.
+
+### Options
+
+| Option | Effect |
+|---|---|
+| `-s, --snapshot ID` | Snapshot to publish. **Required.** |
+| `--repo-name NAME` | Use this Nexus repository instead of the derived name. |
+| `--blob-store NAME` | Blob store for a repository this creates. Default: `default`. |
+| `--with-meta` | Publish `.meta/` too, including upstream's signed metadata. |
+| `-r, --root DIR`, `--snapshot-root DIR` | As `reposync-snapshot`. |
+| `-n, --dry-run` | Report what would be created and uploaded; change nothing. |
+| `-q, --quiet` | Only report problems. |
+
+Exit codes extend the sync tool's rather than reinterpreting them: `1` usage or
+preflight, `4` filesystem including a snapshot that no longer matches its
+`rpms.list`, `5` snapshot not `complete`, and `6` for Nexus or transport errors.
+
+### Not yet built
+
+A **group repository** giving a generically-named pointer at whichever snapshot is
+current — the mechanism is a raw group whose `memberNames` is the one snapshot
+repository, so repointing is a single API call and clients never change their
+`baseurl`. The group must also be raw.
+
+### Before publishing much
+
+**Does the blob store deduplicate?** One repository per snapshot means ~4200 mostly
+identical packages each time. Locally that costs a hardlink; in Nexus it may cost a
+full copy. If blobs are not shared, storage grows linearly with publications and
+Nexus wants its own retention policy from the start.
+
 ## Ownership
 
 Snapshots are managed by a team, not one account, so everything the script creates is
@@ -474,7 +580,7 @@ above.
 There are two suites, and they do different jobs. Run both.
 
 ```sh
-pytest                      # unit: 138 cases, the logic in isolation
+pytest                      # unit: 190 cases, the logic in isolation
 tests/smoke.sh              # end-to-end: 151 assertions against the real CLI
 ```
 
@@ -496,6 +602,13 @@ ID ordering across the sequence field, `run.env`'s last-wins rule, `abspath` on 
 that do not exist yet, `primary_diff`'s treatment of a changed checksum *type*, the
 mutation detector, the `repos.d` parser, and argument parsing. Being able to test
 these directly is most of the reason the Python port happened.
+
+They also cover **all** of `reposync-publish`, against a fake appliance rather than a
+mocked HTTP library. `tests/fake_nexus.py` runs an `http.server` on loopback
+implementing the four endpoints the client uses, so auth headers, status codes,
+`continuationToken` pagination and streamed `Content-Length` bodies all have to be
+right for the tests to pass. Mocking `urllib` instead would have tested the mock. It
+can also be told to fail the Nth upload, which is how the resume path is exercised.
 
 They run unprivileged anywhere: `GROUP` is pointed at the invoking user's own group
 for the duration, and the one test needing a second group skips itself when the user
@@ -544,17 +657,26 @@ against a real repository".
 
 ### Layout
 
+Two entry points over one package, which is what makes a second command cheap —
+`reposync-publish` reuses `Snapshot`, `status_of`, `abspath` and `RepoLock` rather
+than reimplementing them.
+
 ```
-reposync-snapshot            # entry point
+reposync-snapshot            # entry point: take a snapshot
+reposync-publish             # entry point: push one to Nexus
 reposync_snapshot/
     cli.py          # argparse and the usage text
-    run.py          # the linear flow: preflight, lock, claim, seed, sync, publish
+    run.py          # the sync flow: preflight, lock, claim, seed, sync, publish
     snapshot.py     # ids, sequencing, status, run.env, rpms.list
     ownership.py    # group, umask, setgid, the checks on what already exists
     verify.py       # repomd/primary parsing, seed verification, mutation detection
     repos.py        # repos.d scanning, dnf.conf reading
     external.py     # dnf/createrepo_c/cp/du, and the lock
     report.py       # the already-complete and failed reports
+    publish_cli.py  # argparse and usage for reposync-publish
+    publish_run.py  # path resolution and error handling for it
+    publish.py      # the publish flow: check, diff, create, upload
+    nexus.py        # the Nexus client, urllib only
 ```
 
 This was bash until it wasn't. The work is process orchestration, path arithmetic and
