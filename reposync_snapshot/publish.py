@@ -42,9 +42,15 @@ def repo_name_for(repoid: str, snap_id: str) -> str:
     return f"{repoid}-{snap_id}"
 
 
-def local_manifest(snap: Snapshot, include_meta: bool = False) -> list[str]:
-    """Every file to publish, snapshot-relative, sorted for a stable report."""
-    return sorted(snapshot_files(snap.path, include_meta=include_meta))
+def local_manifest(snap: Snapshot) -> list[str]:
+    """Every file to publish, snapshot-relative, sorted for a stable report.
+
+    .meta/ is included.  It costs almost nothing beside the packages and it carries
+    upstream-repodata/ -- upstream's *signed* repomd.xml -- so provenance travels
+    with the snapshot and the published tree is byte-identical to the local one.
+    dnf never looks at it.
+    """
+    return sorted(snapshot_files(snap.path, include_meta=True))
 
 
 def check_publishable(snap: Snapshot) -> None:
@@ -125,7 +131,6 @@ def publish(
     snap: Snapshot,
     repository: str,
     blob_store: str,
-    include_meta: bool,
     dry_run: bool,
     lockfile: Path,
     say: Callable[[str], None],
@@ -140,7 +145,7 @@ def publish(
             f"not a usable Nexus repository name: {repository}",
         )
 
-    manifest = local_manifest(snap, include_meta=include_meta)
+    manifest = local_manifest(snap)
     if not manifest:
         raise PublishError(EX_FS, f"{snap.snap_id} contains no files to publish")
 

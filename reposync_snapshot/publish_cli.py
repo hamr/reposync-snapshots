@@ -27,7 +27,6 @@ Options:
                       Nexus repository to use instead of the derived name
       --blob-store NAME
                       blob store for a repository this creates (default: default)
-      --with-meta     publish .meta/ as well, including upstream's signed metadata
   -r, --root DIR      project root (default: directory containing this script)
       --snapshot-root DIR
                       where snapshot trees live (default: ROOT/snapshots)
@@ -44,8 +43,15 @@ Credentials:
     NEXUS_USER                     account name
     NEXUS_TOKEN or NEXUS_PASSWORD  token preferred
 
-  Creating a repository needs nx-repository-admin on that account.  Uploading
-  alone does not.
+  Two different privileges are involved.  Uploading into a repository that
+  already exists needs only write access to its contents -- the
+  nx-repository-view family.  Creating one, which this does on every publish,
+  needs a repository-administration privilege -- the nx-repository-admin
+  family.  That can be scoped to creating raw hosted repositories; it does not
+  have to be a general admin account.
+
+The whole snapshot is published, .meta/ included, so the Nexus copy is
+byte-identical to the local one and carries upstream's signed metadata with it.
 
 Re-running is safe: what has already been uploaded is asked of Nexus rather than
 recorded here, so an interrupted publish resumes and a finished one is a no-op.
@@ -65,7 +71,6 @@ class PublishOptions:
     snapshot_id: str = ""
     repo_name: Optional[str] = None
     blob_store: str = "default"
-    with_meta: bool = False
     root: Optional[str] = None
     snapshot_root: Optional[str] = None
     dry_run: bool = False
@@ -84,7 +89,6 @@ def _build_parser(prog: str) -> _Parser:
     p.add_argument("-s", "--snapshot", dest="snapshot_id", metavar="ID")
     p.add_argument("--repo-name", dest="repo_name", metavar="NAME")
     p.add_argument("--blob-store", dest="blob_store", default="default", metavar="NAME")
-    p.add_argument("--with-meta", dest="with_meta", action="store_true")
     p.add_argument("-r", "--root", metavar="DIR")
     p.add_argument("--snapshot-root", dest="snapshot_root", metavar="DIR")
     p.add_argument("-n", "--dry-run", dest="dry_run", action="store_true")
@@ -130,7 +134,6 @@ def parse_args(argv: list[str], prog: str) -> PublishOptions:
         snapshot_id=ns.snapshot_id,
         repo_name=ns.repo_name,
         blob_store=ns.blob_store,
-        with_meta=ns.with_meta,
         root=ns.root,
         snapshot_root=ns.snapshot_root,
         dry_run=ns.dry_run,

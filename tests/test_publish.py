@@ -57,7 +57,6 @@ def run_publish(snap, appliance, **kw):
     options = dict(
         repository=repo_name_for(REPO, SNAP_ID),
         blob_store="default",
-        include_meta=False,
         dry_run=False,
         lockfile=snap.repodir / ".publish.lock",
         say=lambda _m: None,
@@ -73,15 +72,16 @@ def test_repo_name_appends_the_snapshot_id():
     assert repo_name_for(REPO, SNAP_ID) == "sdr-basesystem-2026-11-20.1"
 
 
-def test_manifest_excludes_meta_by_default(snapshot):
+def test_manifest_covers_the_whole_snapshot(snapshot):
     manifest = local_manifest(snapshot)
     assert "Packages/foo-1.0-1.x86_64.rpm" in manifest
     assert "repodata/repomd.xml" in manifest
-    assert not any(p.startswith(".meta/") for p in manifest)
 
 
-def test_manifest_includes_meta_when_asked(snapshot):
-    manifest = local_manifest(snapshot, include_meta=True)
+def test_manifest_includes_meta(snapshot):
+    # Always published: cheap beside the packages, and it carries
+    # upstream-repodata/ so provenance travels with the snapshot.
+    manifest = local_manifest(snapshot)
     assert ".meta/run.env" in manifest
     assert ".meta/rpms.list" in manifest
 
@@ -148,6 +148,9 @@ def test_creates_the_repository_and_uploads_everything(snapshot, appliance):
     name = repo_name_for(REPO, SNAP_ID)
     assert name in appliance.state.repositories
     assert appliance.state.paths(name) == [
+        ".meta/rpms.list",
+        ".meta/run.env",
+        ".meta/status",
         "Packages/bar-2.0-1.noarch.rpm",
         "Packages/foo-1.0-1.x86_64.rpm",
         "repodata/repomd.xml",
@@ -161,16 +164,11 @@ def test_uploaded_bytes_match_the_snapshot(snapshot, appliance):
     assert stored["Packages/foo-1.0-1.x86_64.rpm"] == local
 
 
-def test_meta_is_not_published_by_default(snapshot, appliance):
+def test_meta_reaches_nexus(snapshot, appliance):
     run_publish(snapshot, appliance)
     paths = appliance.state.paths(repo_name_for(REPO, SNAP_ID))
-    assert not any(p.startswith(".meta/") for p in paths)
-
-
-def test_with_meta_publishes_the_provenance(snapshot, appliance):
-    run_publish(snapshot, appliance, include_meta=True)
-    paths = appliance.state.paths(repo_name_for(REPO, SNAP_ID))
     assert ".meta/run.env" in paths
+    assert ".meta/status" in paths
 
 
 #-- idempotency and resume ----------------------------------------------------
@@ -198,7 +196,7 @@ def test_an_interrupted_publish_resumes_where_it_stopped(snapshot, appliance):
 
     appliance.state.fail_upload_number = 0
     assert run_publish(snapshot, appliance) == EX_OK
-    assert len(appliance.state.paths(name)) == 3
+    assert len(appliance.state.paths(name)) == 6
 
 
 def test_an_existing_repository_is_not_recreated(snapshot, appliance):
@@ -229,7 +227,11 @@ def test_plan_reports_a_partial_upload(snapshot, appliance):
     plan = build_plan(client, name, local_manifest(snapshot))
     assert plan.create is False
     assert plan.already == 1
+    assert "repodata/repomd.xml" not in plan.upload      # the one already there
     assert sorted(plan.upload) == [
+        ".meta/rpms.list",
+        ".meta/run.env",
+        ".meta/status",
         "Packages/bar-2.0-1.noarch.rpm",
         "Packages/foo-1.0-1.x86_64.rpm",
     ]
@@ -240,7 +242,7 @@ def test_dry_run_changes_nothing(snapshot, appliance, capsys):
     assert appliance.state.repositories == {}
     assert [r for r in appliance.state.requests if r[0] in ("PUT", "POST")] == []
     out = capsys.readouterr().out
-    assert "upload:   3" in out
+    assert "upload:   6" in out
 
 
 def test_dry_run_takes_no_lock(snapshot, appliance):

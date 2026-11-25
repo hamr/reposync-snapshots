@@ -296,9 +296,17 @@ design, and the [ownership remediation](#why-it-reports-instead-of-fixing) —
 `find … -xdev -exec chmod g+w {} +` — would widen anything sitting in it. Put the
 variables in a systemd `EnvironmentFile` or a cron wrapper outside the tree.
 
-Creating a repository needs **`nx-repository-admin`** on that account. Uploading
-alone does not, so if that grant is unacceptable for an unattended credential, have
-an admin pre-create the repositories and the tool will use them.
+Two different privileges are involved, and the second is easy to miss until a 403
+arrives. **Uploading** into a repository that already exists needs write access to
+its *contents* — the `nx-repository-view-…` family. **Creating** one needs a
+repository *administration* privilege — the `nx-repository-admin-…` family — because
+it writes repository configuration rather than content. Repo-per-snapshot means every
+publish creates one, so the account needs both.
+
+The admin privilege can be scoped to creating raw hosted repositories; it does not
+have to be a general admin account. If even that is unacceptable for an unattended
+credential, have an admin pre-create the repositories and the tool will use them as
+they are.
 
 ### Why raw and not yum
 
@@ -327,10 +335,10 @@ there.
 | Asks Nexus what it already holds | no local record to drift; an interrupted upload resumes and a finished one is a no-op |
 | Creates the repository if absent | then uploads only what is missing |
 
-`.meta/` is **not** published by default — it is this tool's bookkeeping rather than
-repository content. `--with-meta` includes it, which also carries
-`upstream-repodata/` across, so a consumer can check provenance against upstream's
-*signed* `repomd.xml`.
+The whole snapshot is published, `.meta/` included, so the Nexus copy is
+byte-identical to the local one. That carries `upstream-repodata/` across — upstream's
+*signed* `repomd.xml` — so provenance travels with the snapshot. It costs almost
+nothing beside the packages, and dnf never looks at it.
 
 An asset in Nexus that is not in the snapshot is left alone. The repository is ours
 by name, but deleting from it is not this tool's job.
@@ -342,7 +350,6 @@ by name, but deleting from it is not this tool's job.
 | `-s, --snapshot ID` | Snapshot to publish. **Required.** |
 | `--repo-name NAME` | Use this Nexus repository instead of the derived name. |
 | `--blob-store NAME` | Blob store for a repository this creates. Default: `default`. |
-| `--with-meta` | Publish `.meta/` too, including upstream's signed metadata. |
 | `-r, --root DIR`, `--snapshot-root DIR` | As `reposync-snapshot`. |
 | `-n, --dry-run` | Report what would be created and uploaded; change nothing. |
 | `-q, --quiet` | Only report problems. |
@@ -357,13 +364,6 @@ A **group repository** giving a generically-named pointer at whichever snapshot 
 current — the mechanism is a raw group whose `memberNames` is the one snapshot
 repository, so repointing is a single API call and clients never change their
 `baseurl`. The group must also be raw.
-
-### Before publishing much
-
-**Does the blob store deduplicate?** One repository per snapshot means ~4200 mostly
-identical packages each time. Locally that costs a hardlink; in Nexus it may cost a
-full copy. If blobs are not shared, storage grows linearly with publications and
-Nexus wants its own retention policy from the start.
 
 ## Ownership
 
@@ -580,7 +580,7 @@ above.
 There are two suites, and they do different jobs. Run both.
 
 ```sh
-pytest                      # unit: 190 cases, the logic in isolation
+pytest                      # unit: 189 cases, the logic in isolation
 tests/smoke.sh              # end-to-end: 151 assertions against the real CLI
 ```
 
