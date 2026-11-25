@@ -287,7 +287,7 @@ From the environment, never from a file:
 
 ```sh
 export NEXUS_URL=https://nexus.example/
-export NEXUS_USER=svc-reposync
+export NEXUS_USER=admin
 export NEXUS_TOKEN=...            # or NEXUS_PASSWORD
 ```
 
@@ -296,17 +296,12 @@ design, and the [ownership remediation](#why-it-reports-instead-of-fixing) —
 `find … -xdev -exec chmod g+w {} +` — would widen anything sitting in it. Put the
 variables in a systemd `EnvironmentFile` or a cron wrapper outside the tree.
 
-Two different privileges are involved, and the second is easy to miss until a 403
-arrives. **Uploading** into a repository that already exists needs write access to
-its *contents* — the `nx-repository-view-…` family. **Creating** one needs a
-repository *administration* privilege — the `nx-repository-admin-…` family — because
-it writes repository configuration rather than content. Repo-per-snapshot means every
-publish creates one, so the account needs both.
-
-The admin privilege can be scoped to creating raw hosted repositories; it does not
-have to be a general admin account. If even that is unacceptable for an unattended
-credential, have an admin pre-create the repositories and the tool will use them as
-they are.
+This deployment uses the `admin` account, which covers everything. Worth recording
+what the tool actually needs, should a narrower account ever be wanted: **write**
+on the repository contents to upload (`nx-repository-view-…`), and **create** on raw
+hosted repositories (`nx-repository-admin-…`), because repo-per-snapshot means every
+publish makes one. It never deletes a repository or an asset, so nothing beyond
+those two is required.
 
 ### Why raw and not yum
 

@@ -43,12 +43,9 @@ Credentials:
     NEXUS_USER                     account name
     NEXUS_TOKEN or NEXUS_PASSWORD  token preferred
 
-  Two different privileges are involved.  Uploading into a repository that
-  already exists needs only write access to its contents -- the
-  nx-repository-view family.  Creating one, which this does on every publish,
-  needs a repository-administration privilege -- the nx-repository-admin
-  family.  That can be scoped to creating raw hosted repositories; it does not
-  have to be a general admin account.
+  The account needs write on the repository contents to upload, and create on
+  raw hosted repositories, since every publish makes one.  Nothing is ever
+  deleted, so no further privilege is required.
 
 The whole snapshot is published, .meta/ included, so the Nexus copy is
 byte-identical to the local one and carries upstream's signed metadata with it.
