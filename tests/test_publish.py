@@ -8,7 +8,9 @@ decision, the upload and the refusals are tested as they actually compose.
 
 import pytest
 
-from reposync_snapshot import EX_FS, EX_OK, EX_STATE, EX_USAGE, external
+from reposync_snapshot import (
+    EX_FS, EX_NEXUS, EX_OK, EX_STATE, EX_USAGE, NEXUS_BLOB_STORE, external,
+)
 from reposync_snapshot.publish import (
     PublishError,
     build_plan,
@@ -146,6 +148,55 @@ def test_a_missing_token_is_refused(snapshot, appliance, monkeypatch):
         run_publish(snapshot, appliance)
     assert caught.value.code == EX_USAGE
     assert "NEXUS_TOKEN" in caught.value.message
+
+
+def test_a_missing_blob_store_is_refused_with_instructions(snapshot, appliance):
+    appliance.state.blob_stores.discard(NEXUS_BLOB_STORE)
+    with pytest.raises(PublishError) as caught:
+        run_publish(snapshot, appliance)
+    assert caught.value.code == EX_NEXUS
+    message = caught.value.message
+    assert f"blob store '{NEXUS_BLOB_STORE}' does not exist" in message
+    assert "Create Blob Store" in message        # the UI route
+    assert "blobstores/file" in message          # and the API one
+    assert "Nothing has been changed." in message
+
+
+def test_a_missing_blob_store_is_caught_before_the_snapshot_is_walked(
+    snapshot, appliance
+):
+    # Break the snapshot too: the blob store should still be what gets reported,
+    # which is the whole point of checking it up front rather than discovering it
+    # in a 400 from repository creation.
+    appliance.state.blob_stores.discard(NEXUS_BLOB_STORE)
+    (snapshot.path / "Packages" / "foo-1.0-1.x86_64.rpm").unlink()
+    with pytest.raises(PublishError) as caught:
+        run_publish(snapshot, appliance)
+    assert "blob store" in caught.value.message
+    assert "rpms.list" not in caught.value.message
+
+
+def test_a_missing_blob_store_creates_nothing(snapshot, appliance):
+    appliance.state.blob_stores.discard(NEXUS_BLOB_STORE)
+    with pytest.raises(PublishError):
+        run_publish(snapshot, appliance)
+    assert appliance.state.repositories == {}
+    assert [r for r in appliance.state.requests if r[0] in ("POST", "PUT")] == []
+
+
+def test_the_blob_store_check_names_what_does_exist(snapshot, appliance):
+    appliance.state.blob_stores = {"default", "other-store"}
+    with pytest.raises(PublishError) as caught:
+        run_publish(snapshot, appliance)
+    assert "default, other-store" in caught.value.message
+
+
+def test_dry_run_also_refuses_a_missing_blob_store(snapshot, appliance):
+    # A dry run that said "would create" when the publish cannot work would be
+    # worse than useless.
+    appliance.state.blob_stores.discard(NEXUS_BLOB_STORE)
+    with pytest.raises(PublishError):
+        run_publish(snapshot, appliance, dry_run=True)
 
 
 def test_credentials_are_checked_before_the_snapshot_is_walked(

@@ -6,6 +6,7 @@ pagination, streamed PUT bodies and Content-Length all have to be right.
 
 Implements only what reposync-publish touches:
 
+    GET  /service/rest/v1/blobstores                list blob stores
     GET  /service/rest/v1/repositories              list repositories
     POST /service/rest/v1/repositories/raw/hosted   create one
     GET  /service/rest/v1/assets?repository=&...    list assets, paginated
@@ -17,6 +18,8 @@ import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+from reposync_snapshot import NEXUS_BLOB_STORE
+
 PAGE_SIZE = 10
 
 
@@ -24,6 +27,9 @@ class FakeNexusState:
     """What the appliance would hold, plus knobs for making it misbehave."""
 
     def __init__(self):
+        # Seeded with the store the package is configured to use, so tests of
+        # everything else are not all about blob stores.
+        self.blob_stores: set[str] = {"default", NEXUS_BLOB_STORE}
         self.repositories: dict[str, dict] = {}
         self.assets: dict[str, dict[str, bytes]] = {}
         self.requests: list[tuple[str, str]] = []
@@ -86,6 +92,10 @@ class _Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         query = urllib.parse.parse_qs(parsed.query)
 
+        if parsed.path == "/service/rest/v1/blobstores":
+            return self._send(200, [{"name": n, "type": "File"}
+                                    for n in sorted(self.state.blob_stores)])
+
         if parsed.path == "/service/rest/v1/repositories":
             return self._send(200, list(self.state.repositories.values()))
 
@@ -117,6 +127,10 @@ class _Handler(BaseHTTPRequestHandler):
             name = body.get("name", "")
             if name in self.state.repositories:
                 return self._send(400, {"message": "repository already exists"})
+            store = body.get("storage", {}).get("blobStoreName", "")
+            if store not in self.state.blob_stores:
+                return self._send(400, [{"id": "*", "message":
+                    f"Blob Store '{store}' is not a valid blob store"}])
             self.state.add_repository(
                 name, body.get("storage", {}).get("blobStoreName", ""))
             return self._send(201)

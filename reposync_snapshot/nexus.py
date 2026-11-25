@@ -29,6 +29,7 @@ from . import DEFAULT_NEXUS_USER, NEXUS_BLOB_STORE
 REPO_NAME_RE = re.compile(r"^[a-zA-Z0-9\-][a-zA-Z0-9_\-.]*$")
 
 ASSETS_PAGE = "/service/rest/v1/assets"
+BLOBSTORES = "/service/rest/v1/blobstores"
 RAW_HOSTED = "/service/rest/v1/repositories/raw/hosted"
 REPOSITORIES = "/service/rest/v1/repositories"
 
@@ -117,6 +118,15 @@ class Nexus:
             return json.loads(response.read().decode())
 
     #-- operations ------------------------------------------------------------
+
+    def blob_stores(self) -> list[str]:
+        """Names of every blob store on the appliance.
+
+        One cheap GET, so a blob store that does not exist is reported by name
+        before the snapshot is walked rather than as a 400 from repository
+        creation afterwards.
+        """
+        return [store.get("name", "") for store in self._get_json(BLOBSTORES)]
 
     def repository_exists(self, name: str) -> bool:
         for repo in self._get_json(REPOSITORIES):

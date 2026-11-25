@@ -53,6 +53,9 @@ Credentials:
   raw hosted repositories, since every publish makes one.  Nothing is ever
   deleted, so no further privilege is required.
 
+The nersc-sdr blob store must already exist; this does not create one, and
+says how if it is missing.
+
 The whole snapshot is published, .meta/ included, so the Nexus copy is
 byte-identical to the local one and carries upstream's signed metadata with it.
 

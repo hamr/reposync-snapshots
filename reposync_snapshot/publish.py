@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import EX_FS, EX_NEXUS, EX_OK, EX_STATE, EX_USAGE
+from . import EX_FS, EX_NEXUS, EX_OK, EX_STATE, EX_USAGE, NEXUS_BLOB_STORE
 from . import external
 from .nexus import Credentials, Nexus, NexusError, valid_repo_name
 from .snapshot import STATUS_COMPLETE, Snapshot, snapshot_files, status_of
@@ -51,6 +51,51 @@ def local_manifest(snap: Snapshot) -> list[str]:
     dnf never looks at it.
     """
     return sorted(snapshot_files(snap.path, include_meta=True))
+
+
+def blob_store_help(name: str, url: str) -> str:
+    """How to create the blob store, for someone who has just been told it is absent.
+
+    Deliberately instructions rather than an API call this makes itself.  A blob
+    store allocates storage and picks a type and a path; that is appliance
+    administration, and getting it wrong is worse than not doing it.  Same posture
+    as the ownership checks -- say exactly what to run, then stop.
+    """
+    return f"""
+
+Create it once, as an administrator.  In the Nexus UI:
+
+    Administration -> Repository -> Blob Stores -> Create Blob Store
+    type: File     name: {name}
+
+Or over the API, choosing a path that suits the appliance:
+
+    curl -u "$NEXUS_USER:$NEXUS_TOKEN" -X POST \\
+        -H 'Content-Type: application/json' \\
+        '{url.rstrip('/')}/service/rest/v1/blobstores/file' \\
+        -d '{{"name":"{name}","path":"/nexus-data/blobs/{name}"}}'
+
+Then re-run this command.  Nothing has been changed.
+"""
+
+
+def check_blob_store(nexus: Nexus, name: str, url: str) -> None:
+    """Refuse if the blob store a new repository would be created in is absent.
+
+    Costs one GET, and buys a failure that names the blob store up front instead
+    of a 400 from repository creation after the snapshot has been walked twice.
+    """
+    try:
+        existing = nexus.blob_stores()
+    except NexusError as exc:
+        raise PublishError(EX_NEXUS, str(exc))
+    if name not in existing:
+        raise PublishError(
+            EX_NEXUS,
+            f"blob store '{name}' does not exist on this appliance "
+            f"(found: {', '.join(sorted(existing)) or 'none'})"
+            + blob_store_help(name, url),
+        )
 
 
 def check_publishable(snap: Snapshot) -> None:
@@ -150,6 +195,8 @@ def publish(
             EX_USAGE,
             f"not a usable Nexus repository name: {repository}",
         )
+
+    check_blob_store(nexus, NEXUS_BLOB_STORE, creds.url)
 
     check_publishable(snap)
     check_intact(snap)

@@ -337,7 +337,8 @@ there.
 
 | | |
 |---|---|
-| Creates the repository in the `nersc-sdr` blob store | fixed in `reposync_snapshot/__init__.py`; only applies at creation, since an existing repository keeps the store it was made with |
+| Checks the `nersc-sdr` blob store exists | one `GET`, so a missing one is named up front rather than surfacing as a 400 after the snapshot has been walked |
+| Creates the repository in that blob store | fixed in `reposync_snapshot/__init__.py`; only applies at creation, since an existing repository keeps the store it was made with |
 | Refuses anything not `complete` | a failed or interrupted snapshot is not publishable |
 | Checks the tree against `.meta/rpms.list` | catches a snapshot that changed after it completed, before that gets copied into Nexus — costs a walk, no hashing |
 | Takes `snapshots/<repoid>/.publish.lock` | its own lock, so two publishes cannot collide and publishing never blocks a sync |
@@ -366,6 +367,35 @@ by name, but deleting from it is not this tool's job.
 Exit codes extend the sync tool's rather than reinterpreting them: `1` usage or
 preflight, `4` filesystem including a snapshot that no longer matches its
 `rpms.list`, `5` snapshot not `complete`, and `6` for Nexus or transport errors.
+
+### The blob store must exist first
+
+`nersc-sdr` is not created by this tool, deliberately. A blob store allocates
+storage and picks a type and a path — appliance administration, where getting it
+wrong is worse than not doing it. Same posture as the
+[ownership checks](#why-it-reports-instead-of-fixing): detect, explain, refuse, and
+leave the acting to someone who meant it.
+
+If it is absent the run stops at exit 6, having changed nothing, and prints both
+routes to fixing it:
+
+```
+reposync-publish: blob store 'nersc-sdr' does not exist on this appliance (found: default)
+
+Create it once, as an administrator.  In the Nexus UI:
+
+    Administration -> Repository -> Blob Stores -> Create Blob Store
+    type: File     name: nersc-sdr
+
+Or over the API, choosing a path that suits the appliance:
+
+    curl -u "$NEXUS_USER:$NEXUS_TOKEN" -X POST \
+        -H 'Content-Type: application/json' \
+        'https://nexus.example/service/rest/v1/blobstores/file' \
+        -d '{"name":"nersc-sdr","path":"/nexus-data/blobs/nersc-sdr"}'
+
+Then re-run this command.  Nothing has been changed.
+```
 
 ### Not yet built
 
@@ -589,7 +619,7 @@ above.
 There are two suites, and they do different jobs. Run both.
 
 ```sh
-pytest                      # unit: 201 cases, the logic in isolation
+pytest                      # unit: 206 cases, the logic in isolation
 tests/smoke.sh              # end-to-end: 151 assertions against the real CLI
 ```
 
