@@ -1,18 +1,18 @@
-"""Unit tests for seed verification and mutation detection.
+"""Seed verification and mutation detection.
 
 The integration suite proves these work through a whole sync.  These pin the
 decisions inside them -- particularly that a changed checksum *type* is not treated
 as a changed checksum, which if it were would unlink an entire tree the first time
 upstream moved from sha256 to sha512.
 
-    python3 -m unittest discover -s tests -t .
+    pytest
 """
 
 import gzip
 import os
-import unittest
 from pathlib import Path
-from tempfile import TemporaryDirectory
+
+import pytest
 
 from reposync_snapshot.verify import (
     MUTATED_LIST,
@@ -40,14 +40,10 @@ def primary_xml(packages, namespaced=True):
     return f"{opening}{body}</metadata>\n"
 
 
-class TempTree(unittest.TestCase):
-    def setUp(self):
-        self._tmp = TemporaryDirectory()
-        self.root = Path(self._tmp.name)
-        self.addCleanup(self._tmp.cleanup)
-
-    def write_primary(self, name, packages, gz=False, namespaced=True):
-        path = self.root / name
+@pytest.fixture
+def write_primary(tmp_path):
+    def _write(name, packages, gz=False, namespaced=True):
+        path = tmp_path / name
         data = primary_xml(packages, namespaced).encode()
         if gz:
             with gzip.open(path, "wb") as fh:
@@ -55,174 +51,203 @@ class TempTree(unittest.TestCase):
         else:
             path.write_bytes(data)
         return path
+    return _write
 
 
-class TestLoadPrimary(TempTree):
-    def test_reads_gzip_and_plain_identically(self):
-        packages = [("Packages/a.rpm", "sha256", "aaa")]
-        plain = load_primary(self.write_primary("p.xml", packages))
-        gzipped = load_primary(self.write_primary("p.xml.gz", packages, gz=True))
-        self.assertEqual(plain, gzipped)
-        self.assertEqual(plain, {"Packages/a.rpm": ("sha256", "aaa")})
-
-    def test_namespace_is_ignored(self):
-        with_ns = load_primary(
-            self.write_primary("a.xml", [("x.rpm", "sha256", "s")], namespaced=True)
-        )
-        without = load_primary(
-            self.write_primary("b.xml", [("x.rpm", "sha256", "s")], namespaced=False)
-        )
-        self.assertEqual(with_ns, without)
-
-
-class TestPrimaryDiff(TempTree):
-    def diff(self, seed_pkgs, current_pkgs):
+@pytest.fixture
+def diff(write_primary):
+    def _diff(seed_pkgs, current_pkgs):
         return primary_diff(
-            self.write_primary("seed.xml", seed_pkgs),
-            self.write_primary("cur.xml", current_pkgs),
+            write_primary("seed.xml", seed_pkgs),
+            write_primary("cur.xml", current_pkgs),
         )
-
-    def test_changed_checksum_is_reported(self):
-        result = self.diff(
-            [("Packages/a.rpm", "sha256", "old")],
-            [("Packages/a.rpm", "sha256", "new")],
-        )
-        self.assertEqual(result.changed, ["Packages/a.rpm"])
-        self.assertEqual(result.incomparable, 0)
-
-    def test_identical_checksum_is_not_reported(self):
-        result = self.diff(
-            [("Packages/a.rpm", "sha256", "same")],
-            [("Packages/a.rpm", "sha256", "same")],
-        )
-        self.assertEqual(result.changed, [])
-
-    def test_changed_type_counts_as_incomparable_not_changed(self):
-        # The guard that matters: reporting these as changed would unlink the whole
-        # tree the first time upstream switched hash algorithms.
-        result = self.diff(
-            [("Packages/a.rpm", "sha256", "abc")],
-            [("Packages/a.rpm", "sha512", "abc")],
-        )
-        self.assertEqual(result.changed, [])
-        self.assertEqual(result.incomparable, 1)
-
-    def test_package_gone_upstream_is_left_for_delete(self):
-        result = self.diff([("Packages/gone.rpm", "sha256", "g")], [])
-        self.assertEqual(result.changed, [])
-
-    def test_package_new_upstream_is_not_our_concern(self):
-        result = self.diff([], [("Packages/new.rpm", "sha256", "n")])
-        self.assertEqual(result.changed, [])
+    return _diff
 
 
-class TestRepomdRevision(TempTree):
-    def revision(self, text):
-        path = self.root / "repomd.xml"
+#-- parsing -------------------------------------------------------------------
+
+
+def test_load_primary_reads_gzip_and_plain_identically(write_primary):
+    packages = [("Packages/a.rpm", "sha256", "aaa")]
+    plain = load_primary(write_primary("p.xml", packages))
+    gzipped = load_primary(write_primary("p.xml.gz", packages, gz=True))
+    assert plain == gzipped == {"Packages/a.rpm": ("sha256", "aaa")}
+
+
+def test_load_primary_ignores_the_namespace(write_primary):
+    with_ns = load_primary(write_primary("a.xml", [("x.rpm", "sha256", "s")]))
+    without = load_primary(
+        write_primary("b.xml", [("x.rpm", "sha256", "s")], namespaced=False)
+    )
+    assert with_ns == without
+
+
+#-- the comparison ------------------------------------------------------------
+
+
+def test_changed_checksum_is_reported(diff):
+    result = diff([("Packages/a.rpm", "sha256", "old")],
+                  [("Packages/a.rpm", "sha256", "new")])
+    assert result.changed == ["Packages/a.rpm"]
+    assert result.incomparable == 0
+
+
+def test_identical_checksum_is_not_reported(diff):
+    result = diff([("Packages/a.rpm", "sha256", "same")],
+                  [("Packages/a.rpm", "sha256", "same")])
+    assert result.changed == []
+
+
+def test_changed_type_counts_as_incomparable_not_changed(diff):
+    # The guard that matters: reporting these as changed would unlink the whole tree
+    # the first time upstream switched hash algorithms.
+    result = diff([("Packages/a.rpm", "sha256", "abc")],
+                  [("Packages/a.rpm", "sha512", "abc")])
+    assert result.changed == []
+    assert result.incomparable == 1
+
+
+def test_package_gone_upstream_is_left_for_delete(diff):
+    assert diff([("Packages/gone.rpm", "sha256", "g")], []).changed == []
+
+
+def test_package_new_upstream_is_not_our_concern(diff):
+    assert diff([], [("Packages/new.rpm", "sha256", "n")]).changed == []
+
+
+#-- repomd --------------------------------------------------------------------
+
+
+@pytest.fixture
+def revision(tmp_path):
+    def _revision(text):
+        path = tmp_path / "repomd.xml"
         path.write_text(text)
         return repomd_revision(path)
-
-    def test_single_line(self):
-        self.assertEqual(self.revision("<repomd><revision>17</revision></repomd>\n"), "17")
-
-    def test_multi_line(self):
-        self.assertEqual(
-            self.revision("<repomd>\n  <revision>18</revision>\n</repomd>\n"), "18"
-        )
-
-    def test_two_on_one_line_takes_the_last(self):
-        # Matches `sed 's:.*<revision>\(.*\)</revision>.*:\1:p'`, whose leading .* is
-        # greedy.  Pathological, but pinned so the port stays faithful.
-        self.assertEqual(
-            self.revision("<revision>A</revision><revision>B</revision>\n"), "B"
-        )
-
-    def test_absent_and_missing_are_empty(self):
-        self.assertEqual(self.revision("<repomd></repomd>\n"), "")
-        self.assertEqual(repomd_revision(self.root / "nope.xml"), "")
+    return _revision
 
 
-class TestLocators(TempTree):
-    def test_primary_in_finds_either_naming(self):
-        (self.root / "a").mkdir()
-        (self.root / "a" / "abc-primary.xml.gz").write_text("")
-        self.assertEqual(
-            primary_in(self.root / "a"), self.root / "a" / "abc-primary.xml.gz"
-        )
-
-    def test_primary_in_returns_none_when_absent(self):
-        (self.root / "b").mkdir()
-        (self.root / "b" / "repomd.xml").write_text("")
-        self.assertIsNone(primary_in(self.root / "b"))
-
-    def test_dnf_repodata_globs_the_hash_suffix(self):
-        target = self.root / "myrepo-a1b2c3" / "repodata"
-        target.mkdir(parents=True)
-        self.assertEqual(dnf_repodata(str(self.root), "myrepo"), target)
-
-    def test_dnf_repodata_falls_back_to_the_exact_name(self):
-        target = self.root / "plainrepo" / "repodata"
-        target.mkdir(parents=True)
-        self.assertEqual(dnf_repodata(str(self.root), "plainrepo"), target)
-
-    def test_dnf_repodata_none_when_unknown_or_unset(self):
-        self.assertIsNone(dnf_repodata(str(self.root), "nosuch"))
-        self.assertIsNone(dnf_repodata(None, "myrepo"))
+def test_revision_single_line(revision):
+    assert revision("<repomd><revision>17</revision></repomd>\n") == "17"
 
 
-class TestMutationDetection(TempTree):
-    def setUp(self):
-        super().setUp()
-        self.seed = self.root / "seed" / "Packages"
-        self.snap = self.root / "snap"
-        self.seed.mkdir(parents=True)
-        (self.snap / ".meta").mkdir(parents=True)
-        (self.snap / "Packages").mkdir()
-        for name, data in [("clobber.rpm", "original"), ("safe.rpm", "safe"),
-                           ("gone.rpm", "gone"), ("keep.rpm", "keep")]:
-            src = self.seed / name
-            src.write_text(data)
-            os.link(src, self.snap / "Packages" / name)   # what cp -al produces
-        record_seed_state(self.snap)
-
-    def test_detects_a_rewrite_through_the_shared_inode(self):
-        # Exactly what librepo's O_TRUNC does to a seeded hardlink.
-        (self.snap / "Packages" / "clobber.rpm").write_text("rewritten in place")
-        mutated = check_seed_mutation(self.snap)
-        self.assertEqual([Path(p).name for p in mutated], ["clobber.rpm"])
-        # and the seed really was changed -- the hazard, not just the bookkeeping
-        self.assertEqual((self.seed / "clobber.rpm").read_text(), "rewritten in place")
-
-    def test_ignores_a_replacement_that_got_a_fresh_inode(self):
-        path = self.snap / "Packages" / "safe.rpm"
-        path.unlink()
-        path.write_text("freshly downloaded")
-        self.assertEqual(check_seed_mutation(self.snap), [])
-        self.assertEqual((self.seed / "safe.rpm").read_text(), "safe")
-
-    def test_ignores_a_file_delete_removed(self):
-        (self.snap / "Packages" / "gone.rpm").unlink()
-        self.assertEqual(check_seed_mutation(self.snap), [])
-
-    def test_unshared_files_are_never_recorded(self):
-        (self.snap / "Packages" / "solo.rpm").write_text("nlink 1")
-        record_seed_state(self.snap)
-        recorded = (self.snap / ".meta" / SEED_STATE).read_text()
-        self.assertNotIn("solo.rpm", recorded)
-        self.assertIn("clobber.rpm", recorded)
-
-    def test_state_file_is_consumed_and_clean_runs_leave_no_list(self):
-        (self.snap / ".meta" / MUTATED_LIST).write_text("stale\n")
-        self.assertEqual(check_seed_mutation(self.snap), [])
-        self.assertFalse((self.snap / ".meta" / SEED_STATE).exists())
-        self.assertFalse((self.snap / ".meta" / MUTATED_LIST).exists())
-
-    def test_evidence_file_lists_affected_paths(self):
-        (self.snap / "Packages" / "clobber.rpm").write_text("x")
-        check_seed_mutation(self.snap)
-        listed = (self.snap / ".meta" / MUTATED_LIST).read_text()
-        self.assertIn("clobber.rpm", listed)
+def test_revision_multi_line(revision):
+    assert revision("<repomd>\n  <revision>18</revision>\n</repomd>\n") == "18"
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_revision_two_on_one_line_takes_the_last(revision):
+    # Matches `sed 's:.*<revision>\(.*\)</revision>.*:\1:p'`, whose leading .* is
+    # greedy.  Pathological, but pinned so the port stays faithful.
+    assert revision("<revision>A</revision><revision>B</revision>\n") == "B"
+
+
+def test_revision_absent_is_empty(revision):
+    assert revision("<repomd></repomd>\n") == ""
+
+
+def test_revision_missing_file_is_empty(tmp_path):
+    assert repomd_revision(tmp_path / "nope.xml") == ""
+
+
+#-- locators ------------------------------------------------------------------
+
+
+def test_primary_in_finds_the_hashed_name(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "abc-primary.xml.gz").write_text("")
+    assert primary_in(tmp_path / "a") == tmp_path / "a" / "abc-primary.xml.gz"
+
+
+def test_primary_in_none_when_absent(tmp_path):
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b" / "repomd.xml").write_text("")
+    assert primary_in(tmp_path / "b") is None
+
+
+def test_dnf_repodata_globs_the_hash_suffix(tmp_path):
+    target = tmp_path / "myrepo-a1b2c3" / "repodata"
+    target.mkdir(parents=True)
+    assert dnf_repodata(str(tmp_path), "myrepo") == target
+
+
+def test_dnf_repodata_falls_back_to_the_exact_name(tmp_path):
+    target = tmp_path / "plainrepo" / "repodata"
+    target.mkdir(parents=True)
+    assert dnf_repodata(str(tmp_path), "plainrepo") == target
+
+
+def test_dnf_repodata_none_when_unknown(tmp_path):
+    assert dnf_repodata(str(tmp_path), "nosuch") is None
+
+
+def test_dnf_repodata_none_without_a_cachedir():
+    assert dnf_repodata(None, "myrepo") is None
+
+
+#-- mutation detection --------------------------------------------------------
+
+
+@pytest.fixture
+def seeded(tmp_path):
+    """A snapshot hardlinked from a seed, with its state already recorded."""
+    seed = tmp_path / "seed" / "Packages"
+    snap = tmp_path / "snap"
+    seed.mkdir(parents=True)
+    (snap / ".meta").mkdir(parents=True)
+    (snap / "Packages").mkdir()
+    for name, data in [("clobber.rpm", "original"), ("safe.rpm", "safe"),
+                       ("gone.rpm", "gone"), ("keep.rpm", "keep")]:
+        src = seed / name
+        src.write_text(data)
+        os.link(src, snap / "Packages" / name)     # what cp -al produces
+    record_seed_state(snap)
+    return seed, snap
+
+
+def test_detects_a_rewrite_through_the_shared_inode(seeded):
+    # Exactly what librepo's O_TRUNC does to a seeded hardlink.
+    seed, snap = seeded
+    (snap / "Packages" / "clobber.rpm").write_text("rewritten in place")
+    mutated = check_seed_mutation(snap)
+    assert [Path(p).name for p in mutated] == ["clobber.rpm"]
+    # and the seed really was changed -- the hazard, not just the bookkeeping
+    assert (seed / "clobber.rpm").read_text() == "rewritten in place"
+
+
+def test_ignores_a_replacement_that_got_a_fresh_inode(seeded):
+    seed, snap = seeded
+    path = snap / "Packages" / "safe.rpm"
+    path.unlink()
+    path.write_text("freshly downloaded")
+    assert check_seed_mutation(snap) == []
+    assert (seed / "safe.rpm").read_text() == "safe"
+
+
+def test_ignores_a_file_delete_removed(seeded):
+    _, snap = seeded
+    (snap / "Packages" / "gone.rpm").unlink()
+    assert check_seed_mutation(snap) == []
+
+
+def test_unshared_files_are_never_recorded(seeded):
+    _, snap = seeded
+    (snap / "Packages" / "solo.rpm").write_text("nlink 1")
+    record_seed_state(snap)
+    recorded = (snap / ".meta" / SEED_STATE).read_text()
+    assert "solo.rpm" not in recorded
+    assert "clobber.rpm" in recorded
+
+
+def test_state_file_is_consumed_and_clean_runs_leave_no_list(seeded):
+    _, snap = seeded
+    (snap / ".meta" / MUTATED_LIST).write_text("stale\n")
+    assert check_seed_mutation(snap) == []
+    assert not (snap / ".meta" / SEED_STATE).exists()
+    assert not (snap / ".meta" / MUTATED_LIST).exists()
+
+
+def test_evidence_file_lists_affected_paths(seeded):
+    _, snap = seeded
+    (snap / "Packages" / "clobber.rpm").write_text("x")
+    check_seed_mutation(snap)
+    assert "clobber.rpm" in (snap / ".meta" / MUTATED_LIST).read_text()

@@ -1,15 +1,13 @@
-"""Unit tests for argument parsing.
+"""Argument parsing.
 
 tests/smoke.sh covers the five validation messages it greps.  These pin the rest of
 the surface -- defaults, repeatable flags, the negating options -- which the
 integration suite only exercises incidentally.
 
-    python3 -m unittest discover -s tests -t .
+    pytest
 """
 
-import contextlib
-import io
-import unittest
+import pytest
 
 from reposync_snapshot import EX_USAGE
 from reposync_snapshot.cli import DEFAULT_ARCHES, parse_args, usage_text
@@ -21,114 +19,135 @@ def parse(*argv):
     return parse_args(list(argv), PROG)
 
 
-@contextlib.contextmanager
-def captured():
-    out, err = io.StringIO(), io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        yield out, err
+@pytest.fixture
+def usage_error(capsys):
+    """Assert argv is rejected with EX_USAGE, returning what went to stderr."""
+    def _check(*argv, message=None):
+        with pytest.raises(SystemExit) as caught:
+            parse(*argv)
+        assert caught.value.code == EX_USAGE
+        err = capsys.readouterr().err
+        if message is not None:
+            assert message in err
+        return err
+    return _check
 
 
-class TestDefaults(unittest.TestCase):
-    def test_bare_repoid_gets_the_default_arches(self):
-        self.assertEqual(parse("myrepo").arches, DEFAULT_ARCHES)
-
-    def test_defaults_are_the_permissive_ones(self):
-        opts = parse("myrepo")
-        self.assertTrue(opts.do_seed)
-        self.assertTrue(opts.do_seed_verify)
-        self.assertTrue(opts.do_createrepo)
-        self.assertTrue(opts.do_latest)
-        self.assertFalse(opts.dry_run)
-        self.assertEqual(opts.keep, 0)
-
-    def test_unset_paths_stay_none_for_later_defaulting_against_root(self):
-        opts = parse("myrepo")
-        self.assertIsNone(opts.root)
-        self.assertIsNone(opts.conf)
-        self.assertIsNone(opts.snapshot_root)
+#-- defaults ------------------------------------------------------------------
 
 
-class TestFlags(unittest.TestCase):
-    def test_arch_is_repeatable_and_replaces_the_default(self):
-        self.assertEqual(parse("-a", "i686", "-a", "aarch64", "r").arches,
-                         ["i686", "aarch64"])
-
-    def test_negating_flags(self):
-        self.assertFalse(parse("--no-seed", "r").do_seed)
-        self.assertFalse(parse("--no-seed-verify", "r").do_seed_verify)
-        self.assertFalse(parse("--no-createrepo", "r").do_createrepo)
-        self.assertFalse(parse("--no-latest", "r").do_latest)
-
-    def test_short_and_long_forms_agree(self):
-        self.assertEqual(parse("-k", "3", "r").keep, parse("--keep", "3", "r").keep)
-        self.assertEqual(parse("-n", "r").dry_run, parse("--dry-run", "r").dry_run)
-        self.assertEqual(parse("-s", "2026-01-01.0", "r").snapshot_id,
-                         parse("--snapshot", "2026-01-01.0", "r").snapshot_id)
-
-    def test_keep_is_an_integer(self):
-        self.assertEqual(parse("-k", "12", "r").keep, 12)
-
-    def test_repo_ids_may_contain_dots_dashes_underscores(self):
-        self.assertEqual(parse("sdr-sle-15-sp6.module_x").repoid,
-                         "sdr-sle-15-sp6.module_x")
+def test_bare_repoid_gets_the_default_arches():
+    assert parse("myrepo").arches == DEFAULT_ARCHES
 
 
-class TestRejections(unittest.TestCase):
-    def assertUsageError(self, *argv, message=None):
-        with captured() as (_, err):
-            with self.assertRaises(SystemExit) as caught:
-                parse(*argv)
-        self.assertEqual(caught.exception.code, EX_USAGE)
-        if message:
-            self.assertIn(message, err.getvalue())
-        return err.getvalue()
-
-    def test_no_repoid_prints_usage_without_a_message(self):
-        text = self.assertUsageError()
-        self.assertIn("Usage:", text)
-
-    def test_extra_positionals(self):
-        self.assertUsageError("a", "b", message="exactly one REPOID")
-
-    def test_invalid_repo_id(self):
-        self.assertUsageError("bad/id", message="invalid repo id")
-        self.assertUsageError("bad id", message="invalid repo id")
-
-    def test_non_numeric_keep(self):
-        self.assertUsageError("-k", "abc", "r", message="non-negative integer")
-
-    def test_negative_keep_is_not_a_digit_string(self):
-        self.assertUsageError("-k", "-1", "r")
-
-    def test_retry_and_force_conflict(self):
-        self.assertUsageError("--retry", "--force", "r", message="mutually exclusive")
-
-    def test_seed_and_no_seed_conflict(self):
-        self.assertUsageError("--seed", "2026-01-01.0", "--no-seed", "r",
-                              message="--seed and --no-seed conflict")
-
-    def test_unknown_option_uses_the_shell_wording(self):
-        # argparse would say "unrecognized arguments"; the contract says otherwise.
-        self.assertUsageError("--nope", "r", message="unknown option: --nope")
+def test_defaults_are_the_permissive_ones():
+    opts = parse("myrepo")
+    assert opts.do_seed
+    assert opts.do_seed_verify
+    assert opts.do_createrepo
+    assert opts.do_latest
+    assert not opts.dry_run
+    assert opts.keep == 0
 
 
-class TestHelp(unittest.TestCase):
-    def test_help_exits_zero_on_stdout(self):
-        with captured() as (out, _):
-            with self.assertRaises(SystemExit) as caught:
-                parse("--help")
-        self.assertEqual(caught.exception.code, 0)
-        self.assertIn("Usage:", out.getvalue())
-
-    def test_usage_documents_every_flag_the_parser_accepts(self):
-        text = usage_text(PROG)
-        for flag in ["--snapshot", "--retry", "--force", "--root", "--snapshot-root",
-                     "--conf", "--arch", "--seed", "--no-seed", "--no-seed-verify",
-                     "--keep", "--dry-run", "--no-createrepo", "--no-latest",
-                     "--quiet", "--help"]:
-            with self.subTest(flag=flag):
-                self.assertIn(flag, text)
+def test_unset_paths_stay_none_for_later_defaulting_against_root():
+    opts = parse("myrepo")
+    assert opts.root is None
+    assert opts.conf is None
+    assert opts.snapshot_root is None
 
 
-if __name__ == "__main__":
-    unittest.main()
+#-- flags ---------------------------------------------------------------------
+
+
+def test_arch_is_repeatable_and_replaces_the_default():
+    assert parse("-a", "i686", "-a", "aarch64", "r").arches == ["i686", "aarch64"]
+
+
+@pytest.mark.parametrize("flag,attr", [
+    ("--no-seed", "do_seed"),
+    ("--no-seed-verify", "do_seed_verify"),
+    ("--no-createrepo", "do_createrepo"),
+    ("--no-latest", "do_latest"),
+])
+def test_negating_flags(flag, attr):
+    assert getattr(parse(flag, "r"), attr) is False
+
+
+@pytest.mark.parametrize("short,long,args", [
+    ("-k", "--keep", ["3"]),
+    ("-s", "--snapshot", ["2026-01-01.0"]),
+    ("-r", "--root", ["/tmp"]),
+    ("-c", "--conf", ["/tmp/c"]),
+])
+def test_short_and_long_forms_agree(short, long, args):
+    assert parse(short, *args, "r") == parse(long, *args, "r")
+
+
+def test_dry_run_short_and_long_agree():
+    assert parse("-n", "r") == parse("--dry-run", "r")
+
+
+def test_keep_is_parsed_as_an_integer():
+    assert parse("-k", "12", "r").keep == 12
+
+
+def test_repo_ids_may_contain_dots_dashes_underscores():
+    assert parse("sdr-sle-15-sp6.module_x").repoid == "sdr-sle-15-sp6.module_x"
+
+
+#-- rejections ----------------------------------------------------------------
+
+
+def test_no_repoid_prints_usage_without_a_message(usage_error):
+    assert "Usage:" in usage_error()
+
+
+def test_extra_positionals(usage_error):
+    usage_error("a", "b", message="exactly one REPOID")
+
+
+@pytest.mark.parametrize("bad", ["bad/id", "bad id", "bad$id"])
+def test_invalid_repo_id(usage_error, bad):
+    usage_error(bad, message="invalid repo id")
+
+
+def test_non_numeric_keep(usage_error):
+    usage_error("-k", "abc", "r", message="non-negative integer")
+
+
+def test_negative_keep_is_not_a_digit_string(usage_error):
+    usage_error("-k", "-1", "r")
+
+
+def test_retry_and_force_conflict(usage_error):
+    usage_error("--retry", "--force", "r", message="mutually exclusive")
+
+
+def test_seed_and_no_seed_conflict(usage_error):
+    usage_error("--seed", "2026-01-01.0", "--no-seed", "r",
+                message="--seed and --no-seed conflict")
+
+
+def test_unknown_option_uses_the_shell_wording(usage_error):
+    # argparse would say "unrecognized arguments"; the contract says otherwise.
+    usage_error("--nope", "r", message="unknown option: --nope")
+
+
+#-- help ----------------------------------------------------------------------
+
+
+def test_help_exits_zero_on_stdout(capsys):
+    with pytest.raises(SystemExit) as caught:
+        parse("--help")
+    assert caught.value.code == 0
+    assert "Usage:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("flag", [
+    "--snapshot", "--retry", "--force", "--root", "--snapshot-root", "--conf",
+    "--arch", "--seed", "--no-seed", "--no-seed-verify", "--keep", "--dry-run",
+    "--no-createrepo", "--no-latest", "--quiet", "--help",
+])
+def test_usage_documents_every_flag_the_parser_accepts(flag):
+    assert flag in usage_text(PROG)

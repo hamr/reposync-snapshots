@@ -1,15 +1,15 @@
-"""Unit tests for the repos.d scan and dnf.conf reading.
+"""The repos.d scan and dnf.conf reading.
 
 The integration suite checks the refusal end to end.  These pin the parsing rules it
 only touches in passing: which lines count as headers, how [main] and comments are
 treated, and the first-seen ordering the report depends on.
 
-    python3 -m unittest discover -s tests -t .
+    pytest
 """
 
-import unittest
 from pathlib import Path
-from tempfile import TemporaryDirectory
+
+import pytest
 
 from reposync_snapshot.repos import (
     DuplicateRepoIds,
@@ -19,132 +19,147 @@ from reposync_snapshot.repos import (
 )
 
 
-class TempTree(unittest.TestCase):
-    def setUp(self):
-        self._tmp = TemporaryDirectory()
-        self.root = Path(self._tmp.name)
-        self.reposdir = self.root / "dnf" / "repos.d"
-        self.reposdir.mkdir(parents=True)
-        self.conf = self.root / "dnf" / "dnf.conf"
-        self.conf.write_text("[main]\n")
-        self.addCleanup(self._tmp.cleanup)
+@pytest.fixture
+def tree(tmp_path):
+    """A ROOT with dnf/repos.d/ and a dnf.conf, plus a helper to add .repo files."""
+    reposdir = tmp_path / "dnf" / "repos.d"
+    reposdir.mkdir(parents=True)
+    conf = tmp_path / "dnf" / "dnf.conf"
+    conf.write_text("[main]\n")
 
-    def repo_file(self, name, text):
-        (self.reposdir / name).write_text(text)
+    class Tree:
+        root = tmp_path
+        def __init__(self):
+            self.reposdir = reposdir
+            self.conf = conf
+        def repo(self, name, text):
+            (reposdir / name).write_text(text)
+        def scan(self):
+            return scan_repo_ids(reposdir, tmp_path)
+        def check(self):
+            return check_unique_repoids(reposdir, tmp_path, conf)
 
-
-class TestScan(TempTree):
-    def test_records_file_and_line_for_each_header(self):
-        self.repo_file("a.repo", "[one]\nbaseurl=x\n[two]\n")
-        found = scan_repo_ids(self.reposdir, self.root)
-        self.assertEqual(found["one"][0].line, 1)
-        self.assertEqual(found["two"][0].line, 3)
-        self.assertEqual(found["one"][0].path, "dnf/repos.d/a.repo")
-
-    def test_commented_headers_do_not_count(self):
-        self.repo_file("a.repo", "#[ghost]\n ; [also-ghost]\n[real]\n")
-        found = scan_repo_ids(self.reposdir, self.root)
-        self.assertEqual(list(found), ["real"])
-
-    def test_main_is_not_a_repo(self):
-        self.repo_file("a.repo", "[main]\n[real]\n")
-        self.assertEqual(list(scan_repo_ids(self.reposdir, self.root)), ["real"])
-
-    def test_leading_whitespace_is_allowed(self):
-        self.repo_file("a.repo", "   [indented]\n")
-        self.assertIn("indented", scan_repo_ids(self.reposdir, self.root))
-
-    def test_crlf_files_parse_the_same(self):
-        self.repo_file("a.repo", "[crlf]\r\nbaseurl=x\r\n")
-        self.assertIn("crlf", scan_repo_ids(self.reposdir, self.root))
-
-    def test_only_dot_repo_files_are_read(self):
-        self.repo_file("a.repo", "[yes]\n")
-        (self.reposdir / "b.conf").write_text("[no]\n")
-        self.assertEqual(list(scan_repo_ids(self.reposdir, self.root)), ["yes"])
-
-    def test_path_outside_root_is_left_absolute(self):
-        other = Path(self._tmp.name) / "elsewhere"
-        other.mkdir()
-        (other / "x.repo").write_text("[outside]\n")
-        found = scan_repo_ids(other, Path("/nowhere"))
-        self.assertTrue(found["outside"][0].path.startswith("/"))
+    return Tree()
 
 
-class TestUniqueness(TempTree):
-    def test_passes_when_every_id_is_unique(self):
-        self.repo_file("a.repo", "[one]\n")
-        self.repo_file("b.repo", "[two]\n")
-        self.assertIsNone(check_unique_repoids(self.reposdir, self.root, self.conf))
-
-    def test_raises_on_a_duplicate_across_files(self):
-        self.repo_file("a.repo", "[dup]\n")
-        self.repo_file("b.repo", "[dup]\n")
-        with self.assertRaises(DuplicateRepoIds):
-            check_unique_repoids(self.reposdir, self.root, self.conf)
-
-    def test_raises_on_a_duplicate_within_one_file(self):
-        self.repo_file("a.repo", "[dup]\nbaseurl=x\n[dup]\n")
-        with self.assertRaises(DuplicateRepoIds):
-            check_unique_repoids(self.reposdir, self.root, self.conf)
-
-    def test_an_unrelated_duplicate_still_blocks(self):
-        # Deliberately global: the ambiguity will bite whoever syncs that repo next.
-        self.repo_file("a.repo", "[wanted]\n")
-        self.repo_file("b.repo", "[other]\n")
-        self.repo_file("c.repo", "[other]\n")
-        with self.assertRaises(DuplicateRepoIds):
-            check_unique_repoids(self.reposdir, self.root, self.conf)
-
-    def test_report_is_indented_two_and_four_and_in_first_seen_order(self):
-        self.repo_file("a.repo", "[zebra]\n[alpha]\n")
-        self.repo_file("b.repo", "[zebra]\n[alpha]\n")
-        with self.assertRaises(DuplicateRepoIds) as caught:
-            check_unique_repoids(self.reposdir, self.root, self.conf)
-        lines = caught.exception.render().splitlines()
-        self.assertEqual(lines[0], "  zebra")          # a.repo sorts first, zebra is
-        self.assertTrue(lines[1].startswith("    "))   # its first header
-        self.assertEqual(lines[3], "  alpha")
-
-    def test_each_duplicate_is_reported_once(self):
-        self.repo_file("a.repo", "[dup]\n")
-        self.repo_file("b.repo", "[dup]\n")
-        self.repo_file("c.repo", "[dup]\n")
-        with self.assertRaises(DuplicateRepoIds) as caught:
-            check_unique_repoids(self.reposdir, self.root, self.conf)
-        rendered = caught.exception.render()
-        self.assertEqual(rendered.count("  dup\n"), 1)
-        self.assertEqual(rendered.count(".repo:"), 3)
-
-    def test_empty_reposdir_warns_rather_than_failing(self):
-        message = check_unique_repoids(self.reposdir, self.root, self.conf)
-        self.assertIsNotNone(message)
-        self.assertIn("no *.repo files", message)
-        self.assertIn(str(self.conf), message)
+#-- scanning ------------------------------------------------------------------
 
 
-class TestDnfConf(TempTree):
-    def test_reads_cachedir(self):
-        self.conf.write_text("[main]\ncachedir=/var/cache/x\n")
-        self.assertEqual(dnf_cachedir(self.conf), "/var/cache/x")
-
-    def test_tolerates_surrounding_whitespace(self):
-        self.conf.write_text("[main]\n  cachedir  =  /var/cache/y  \n")
-        self.assertEqual(dnf_cachedir(self.conf), "/var/cache/y")
-
-    def test_last_definition_wins(self):
-        self.conf.write_text("cachedir=/first\ncachedir=/second\n")
-        self.assertEqual(dnf_cachedir(self.conf), "/second")
-
-    def test_does_not_match_a_similarly_named_key(self):
-        self.conf.write_text("cachedir_extra=/no\n")
-        self.assertIsNone(dnf_cachedir(self.conf))
-
-    def test_absent_key_or_file_is_none(self):
-        self.conf.write_text("[main]\n")
-        self.assertIsNone(dnf_cachedir(self.conf))
-        self.assertIsNone(dnf_cachedir(self.root / "nope.conf"))
+def test_records_file_and_line_for_each_header(tree):
+    tree.repo("a.repo", "[one]\nbaseurl=x\n[two]\n")
+    found = tree.scan()
+    assert found["one"][0].line == 1
+    assert found["two"][0].line == 3
+    assert found["one"][0].path == "dnf/repos.d/a.repo"
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_commented_headers_do_not_count(tree):
+    tree.repo("a.repo", "#[ghost]\n ; [also-ghost]\n[real]\n")
+    assert list(tree.scan()) == ["real"]
+
+
+def test_main_is_not_a_repo(tree):
+    tree.repo("a.repo", "[main]\n[real]\n")
+    assert list(tree.scan()) == ["real"]
+
+
+def test_leading_whitespace_is_allowed(tree):
+    tree.repo("a.repo", "   [indented]\n")
+    assert "indented" in tree.scan()
+
+
+def test_crlf_files_parse_the_same(tree):
+    tree.repo("a.repo", "[crlf]\r\nbaseurl=x\r\n")
+    assert "crlf" in tree.scan()
+
+
+def test_only_dot_repo_files_are_read(tree):
+    tree.repo("a.repo", "[yes]\n")
+    (tree.reposdir / "b.conf").write_text("[no]\n")
+    assert list(tree.scan()) == ["yes"]
+
+
+def test_path_outside_root_is_left_absolute(tmp_path):
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    (other / "x.repo").write_text("[outside]\n")
+    found = scan_repo_ids(other, Path("/nowhere"))
+    assert found["outside"][0].path.startswith("/")
+
+
+#-- uniqueness ----------------------------------------------------------------
+
+
+def test_passes_when_every_id_is_unique(tree):
+    tree.repo("a.repo", "[one]\n")
+    tree.repo("b.repo", "[two]\n")
+    assert tree.check() is None
+
+
+def test_raises_on_a_duplicate_across_files(tree):
+    tree.repo("a.repo", "[dup]\n")
+    tree.repo("b.repo", "[dup]\n")
+    with pytest.raises(DuplicateRepoIds):
+        tree.check()
+
+
+def test_raises_on_a_duplicate_within_one_file(tree):
+    tree.repo("a.repo", "[dup]\nbaseurl=x\n[dup]\n")
+    with pytest.raises(DuplicateRepoIds):
+        tree.check()
+
+
+def test_an_unrelated_duplicate_still_blocks(tree):
+    # Deliberately global: the ambiguity will bite whoever syncs that repo next.
+    tree.repo("a.repo", "[wanted]\n")
+    tree.repo("b.repo", "[other]\n")
+    tree.repo("c.repo", "[other]\n")
+    with pytest.raises(DuplicateRepoIds):
+        tree.check()
+
+
+def test_report_indentation_and_first_seen_order(tree):
+    tree.repo("a.repo", "[zebra]\n[alpha]\n")
+    tree.repo("b.repo", "[zebra]\n[alpha]\n")
+    with pytest.raises(DuplicateRepoIds) as caught:
+        tree.check()
+    lines = caught.value.render().splitlines()
+    assert lines[0] == "  zebra"            # a.repo sorts first, zebra is its first
+    assert lines[1].startswith("    ")      # header, so zebra is seen first
+    assert lines[3] == "  alpha"
+
+
+def test_each_duplicate_is_reported_once(tree):
+    for name in ["a.repo", "b.repo", "c.repo"]:
+        tree.repo(name, "[dup]\n")
+    with pytest.raises(DuplicateRepoIds) as caught:
+        tree.check()
+    rendered = caught.value.render()
+    assert rendered.count("  dup\n") == 1
+    assert rendered.count(".repo:") == 3
+
+
+def test_empty_reposdir_warns_rather_than_failing(tree):
+    message = tree.check()
+    assert message is not None
+    assert "no *.repo files" in message
+    assert str(tree.conf) in message
+
+
+#-- dnf.conf ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("[main]\ncachedir=/var/cache/x\n", "/var/cache/x"),
+    ("[main]\n  cachedir  =  /var/cache/y  \n", "/var/cache/y"),
+    ("cachedir=/first\ncachedir=/second\n", "/second"),      # last wins
+    ("cachedir_extra=/no\n", None),                          # not a prefix match
+    ("[main]\n", None),
+])
+def test_dnf_cachedir(tree, text, expected):
+    tree.conf.write_text(text)
+    assert dnf_cachedir(tree.conf) == expected
+
+
+def test_dnf_cachedir_missing_file_is_none(tmp_path):
+    assert dnf_cachedir(tmp_path / "nope.conf") is None
