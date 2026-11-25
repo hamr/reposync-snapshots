@@ -31,7 +31,8 @@ Options:
                       The group is named after the repo without the snapshot id,
                       so clients keep one baseurl and it resolves elsewhere.
                       Promoting an older snapshot that is already published
-                      uploads nothing and rolls back.
+                      uploads nothing and rolls back -- including one --keep has
+                      pruned locally, since promotion needs nothing on disk.
       --replace       re-upload every file, deleting any that is already there.
                       For a repository left doubtful by an interrupted publish;
                       an ordinary re-run only uploads what is missing.

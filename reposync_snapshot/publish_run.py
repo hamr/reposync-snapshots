@@ -8,7 +8,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import EX_FS, EX_NEXUS, EX_STATE, EX_USAGE
+from . import EX_FS, EX_NEXUS, EX_USAGE
 from .nexus import NexusError
 from .publish import PublishError, group_name_for, publish, repo_name_for
 from .publish_cli import PublishOptions
@@ -40,9 +40,8 @@ def run(opts: PublishOptions, prog: str) -> int:
         repodir = snaproot / opts.repoid
         snap = Snapshot(repodir, opts.snapshot_id, opts.repoid)
 
-        if not snap.path.is_dir():
-            raise PublishError(EX_STATE, f"snapshot not found: {snap.path}")
-
+        # Whether a missing snapshot directory is fatal depends on --promote,
+        # which publish() knows about and this does not, so the check lives there.
         repository = opts.repo_name or repo_name_for(opts.repoid, opts.snapshot_id)
 
         return publish(

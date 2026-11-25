@@ -398,6 +398,23 @@ That last line is the whole rollback story: the older snapshot is already in Nex
 so nothing is uploaded and only the group moves. The group is created on first
 promotion if it does not exist.
 
+**Rolling back is not limited by local retention.** `--keep` prunes old snapshots
+from disk while Nexus keeps the repositories, so the snapshot you want to roll back
+to is often the one that is gone locally. Promotion needs nothing local, so it
+still works, and says so:
+
+```
+$ reposync-publish myrepo -s 2026-11-19.0 --promote
+reposync-publish: no local copy of 2026-11-19.0; promoting myrepo-2026-11-19.0 as it stands in Nexus
+reposync-publish: group myrepo now serves myrepo-2026-11-19.0
+```
+
+What is given up is the intactness check — there is no local copy left to compare
+against, so this takes Nexus's word that the repository is complete. It was checked
+when it was published. Without `--promote` a missing snapshot is still an error,
+since there would be nothing to do, and if the repository is in neither place the
+run refuses rather than creating an empty group.
+
 **Exactly one member, always.** A Nexus group resolves a path against its members
 in order and serves the first hit, so several members would merge into a view that
 is no snapshot in particular. One member is what makes it a pointer rather than a
@@ -671,7 +688,7 @@ above.
 There are two suites, and they do different jobs. Run both.
 
 ```sh
-pytest                      # unit: 224 cases, the logic in isolation
+pytest                      # unit: 229 cases, the logic in isolation
 tests/smoke.sh              # end-to-end: 151 assertions against the real CLI
 ```
 

@@ -136,6 +136,48 @@ def check_blob_store(nexus: Nexus, name: str, url: str) -> None:
         )
 
 
+def promote_only(
+    nexus: Nexus,
+    group: str,
+    repository: str,
+    snap: Snapshot,
+    dry_run: bool,
+    say: Callable[[str], None],
+) -> int:
+    """Move the group with no local snapshot to publish.
+
+    Reached when --promote names a snapshot that is no longer on disk -- pruned
+    by --keep, most likely, which is exactly the snapshot a rollback wants.
+    Rollback would otherwise only reach back as far as the retention window.
+
+    Promotion needs nothing local; what is given up is the intactness check, so
+    this takes Nexus's word that the repository is complete.  It was checked
+    when it was published, and there is no local copy left to check it against.
+    """
+    try:
+        exists = nexus.repository_exists(repository)
+    except NexusError as exc:
+        raise PublishError(EX_NEXUS, str(exc))
+    if not exists:
+        raise PublishError(
+            EX_STATE,
+            f"no local copy of {snap.snap_id}, and no {repository} in Nexus "
+            f"either; nothing to promote",
+        )
+
+    if dry_run:
+        print(f"nexus:    {nexus.base}")
+        print(f"repo:     {repository}  (no local copy; not re-checked)")
+        print(f"upload:   0")
+        print(f"promote:  group {group} -> {repository}")
+        return EX_OK
+
+    say(f"no local copy of {snap.snap_id}; promoting {repository} "
+        f"as it stands in Nexus")
+    promote(nexus, group, repository, say)
+    return EX_OK
+
+
 def check_publishable(snap: Snapshot) -> None:
     """Refuse anything that is not a complete, intact snapshot."""
     state = status_of(snap.path)
@@ -254,6 +296,14 @@ def publish(
             EX_USAGE,
             f"not a usable Nexus repository name: {repository}",
         )
+
+    # A snapshot that is no longer on disk can still be promoted, since
+    # promotion is a Nexus operation and needs nothing local.  Without
+    # --promote there is simply nothing to do, so that stays an error.
+    if not snap.path.is_dir():
+        if not group:
+            raise PublishError(EX_STATE, f"snapshot not found: {snap.path}")
+        return promote_only(nexus, group, repository, snap, dry_run, say)
 
     check_blob_store(nexus, NEXUS_BLOB_STORE, creds.url)
 

@@ -6,6 +6,8 @@ decision, the upload and the refusals are tested as they actually compose.
     pytest
 """
 
+import shutil
+
 import pytest
 
 from reposync_snapshot import (
@@ -450,6 +452,57 @@ def test_promote_refuses_if_the_name_is_taken_by_a_hosted_repository(
     with pytest.raises(PublishError) as caught:
         run_publish(snapshot, appliance, group=GROUP_NAME)
     assert "not a group" in caught.value.message
+
+
+def test_a_pruned_snapshot_can_still_be_promoted(snapshot, appliance):
+    # --keep prunes locally while Nexus keeps the repository, so the snapshot a
+    # rollback wants is the one most likely to be gone.  Promotion needs nothing
+    # local, so it should still work.
+    run_publish(snapshot, appliance)                       # published while it existed
+    shutil.rmtree(snapshot.path)
+    assert run_publish(snapshot, appliance, group=GROUP_NAME) == EX_OK
+    assert appliance.state.members_of(GROUP_NAME) == [repo_name_for(REPO, SNAP_ID)]
+
+
+def test_a_pruned_snapshot_uploads_nothing(snapshot, appliance):
+    run_publish(snapshot, appliance)
+    shutil.rmtree(snapshot.path)
+    before = len(appliance.state.requests)
+    run_publish(snapshot, appliance, group=GROUP_NAME)
+    uploads = [r for r in appliance.state.requests[before:]
+               if r[0] == "PUT" and r[1].startswith("/repository/")]
+    assert uploads == []
+
+
+def test_a_pruned_snapshot_without_promote_is_still_an_error(snapshot, appliance):
+    # Nothing to publish and nothing asked of the group: that is a mistake.
+    run_publish(snapshot, appliance)
+    shutil.rmtree(snapshot.path)
+    with pytest.raises(PublishError) as caught:
+        run_publish(snapshot, appliance)
+    assert caught.value.code == EX_STATE
+    assert "snapshot not found" in caught.value.message
+
+
+def test_promoting_something_in_neither_place_is_refused(snapshot, appliance):
+    shutil.rmtree(snapshot.path)
+    with pytest.raises(PublishError) as caught:
+        run_publish(snapshot, appliance, group=GROUP_NAME)
+    assert caught.value.code == EX_STATE
+    assert "nothing to promote" in caught.value.message
+
+
+def test_a_pruned_snapshot_dry_run_says_it_was_not_rechecked(
+    snapshot, appliance, capsys
+):
+    run_publish(snapshot, appliance)
+    shutil.rmtree(snapshot.path)
+    capsys.readouterr()
+    run_publish(snapshot, appliance, group=GROUP_NAME, dry_run=True)
+    out = capsys.readouterr().out
+    assert "no local copy; not re-checked" in out
+    assert "upload:   0" in out
+    assert GROUP_NAME not in appliance.state.repositories
 
 
 def test_dry_run_reports_the_promotion_without_making_it(snapshot, appliance, capsys):
