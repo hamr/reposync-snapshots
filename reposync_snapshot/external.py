@@ -69,10 +69,32 @@ class RepoLock:
         except OSError:
             os.close(fd)
             raise LockBusy(str(self.path))
-        # Never closed: the descriptor stays open for the life of the process, and
-        # the kernel releases the lock when the last holder exits.
+        # The sync flow never closes this: the descriptor stays open for the life of
+        # the process, and the kernel releases the lock when the last holder exits.
         inherit_fd(fd)
         self.fd = fd
+
+    def release(self) -> None:
+        """Drop the lock explicitly.
+
+        The sync flow does not call this -- it wants the descriptor to outlive the
+        run and be inherited by children.  Publishing is self-contained and may
+        happen more than once in a process, so it releases when done.  flock is
+        per open file description, so without this a second acquire in the same
+        process blocks on the first.
+        """
+        if self.fd is None:
+            return
+        _inherited_fds.discard(self.fd)
+        os.close(self.fd)
+        self.fd = None
+
+    def __enter__(self) -> "RepoLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.release()
 
 
 #-- command construction ------------------------------------------------------

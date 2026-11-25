@@ -1,0 +1,282 @@
+"""The publish flow, end to end against a fake appliance.
+
+These go through publish() rather than the pieces, so the diff, the create-if-absent
+decision, the upload and the refusals are tested as they actually compose.
+
+    pytest
+"""
+
+import pytest
+
+from reposync_snapshot import EX_FS, EX_OK, EX_STATE, EX_USAGE, external
+from reposync_snapshot.publish import (
+    PublishError,
+    build_plan,
+    check_intact,
+    check_publishable,
+    local_manifest,
+    publish,
+    repo_name_for,
+)
+from reposync_snapshot.nexus import Credentials, Nexus
+from reposync_snapshot.snapshot import Snapshot, write_rpm_list
+
+from fake_nexus import FakeNexus
+
+REPO = "sdr-basesystem"
+SNAP_ID = "2026-11-20.1"
+
+
+@pytest.fixture
+def snapshot(tmp_path):
+    """A complete snapshot with packages, repodata and a matching rpms.list."""
+    repodir = tmp_path / "snapshots" / REPO
+    snap = Snapshot(repodir, SNAP_ID, REPO)
+    (snap.path / ".meta").mkdir(parents=True)
+    (snap.path / "Packages").mkdir()
+    for name in ["foo-1.0-1.x86_64.rpm", "bar-2.0-1.noarch.rpm"]:
+        (snap.path / "Packages" / name).write_text(f"contents of {name}")
+    (snap.path / "repodata").mkdir()
+    (snap.path / "repodata" / "repomd.xml").write_text("<repomd/>")
+    (snap.path / ".meta" / "run.env").write_text("repoid=sdr-basesystem\n")
+    write_rpm_list(snap.path)
+    snap.set_status("complete")
+    return snap
+
+
+@pytest.fixture
+def appliance(monkeypatch):
+    with FakeNexus() as fake:
+        monkeypatch.setenv("NEXUS_URL", fake.url)
+        monkeypatch.setenv("NEXUS_USER", fake.state.user)
+        monkeypatch.setenv("NEXUS_TOKEN", fake.state.secret)
+        yield fake
+
+
+def run_publish(snap, appliance, **kw):
+    options = dict(
+        repository=repo_name_for(REPO, SNAP_ID),
+        blob_store="default",
+        include_meta=False,
+        dry_run=False,
+        lockfile=snap.repodir / ".publish.lock",
+        say=lambda _m: None,
+    )
+    options.update(kw)
+    return publish(snap=snap, **options)
+
+
+#-- naming and manifest -------------------------------------------------------
+
+
+def test_repo_name_appends_the_snapshot_id():
+    assert repo_name_for(REPO, SNAP_ID) == "sdr-basesystem-2026-11-20.1"
+
+
+def test_manifest_excludes_meta_by_default(snapshot):
+    manifest = local_manifest(snapshot)
+    assert "Packages/foo-1.0-1.x86_64.rpm" in manifest
+    assert "repodata/repomd.xml" in manifest
+    assert not any(p.startswith(".meta/") for p in manifest)
+
+
+def test_manifest_includes_meta_when_asked(snapshot):
+    manifest = local_manifest(snapshot, include_meta=True)
+    assert ".meta/run.env" in manifest
+    assert ".meta/rpms.list" in manifest
+
+
+def test_manifest_is_sorted(snapshot):
+    manifest = local_manifest(snapshot)
+    assert manifest == sorted(manifest)
+
+
+#-- refusals ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("state", ["failed", "in_progress"])
+def test_only_complete_snapshots_publish(snapshot, state):
+    snapshot.set_status(state)
+    with pytest.raises(PublishError) as caught:
+        check_publishable(snapshot)
+    assert caught.value.code == EX_STATE
+    assert state in caught.value.message
+
+
+def test_a_snapshot_missing_a_package_is_refused(snapshot):
+    # The tree changed after it completed -- a seed written through a shared inode,
+    # a half-finished prune.  Refuse before copying that into Nexus.
+    (snapshot.path / "Packages" / "foo-1.0-1.x86_64.rpm").unlink()
+    with pytest.raises(PublishError) as caught:
+        check_intact(snapshot)
+    assert caught.value.code == EX_FS
+    assert "missing" in caught.value.message
+
+
+def test_a_snapshot_with_an_unexpected_package_is_refused(snapshot):
+    (snapshot.path / "Packages" / "surprise.rpm").write_text("x")
+    with pytest.raises(PublishError, match="unexpected"):
+        check_intact(snapshot)
+
+
+def test_a_snapshot_without_rpms_list_is_refused(snapshot):
+    (snapshot.meta / "rpms.list").unlink()
+    with pytest.raises(PublishError, match="rpms.list"):
+        check_intact(snapshot)
+
+
+def test_an_unusable_repository_name_is_refused_before_any_request(snapshot, appliance):
+    with pytest.raises(PublishError) as caught:
+        run_publish(snapshot, appliance, repository="has space")
+    assert caught.value.code == EX_USAGE
+    assert appliance.state.requests == []
+
+
+def test_missing_credentials_are_refused(snapshot, appliance, monkeypatch):
+    monkeypatch.delenv("NEXUS_URL")
+    with pytest.raises(PublishError) as caught:
+        run_publish(snapshot, appliance)
+    assert caught.value.code == EX_USAGE
+    assert "NEXUS_URL" in caught.value.message
+
+
+#-- the happy path ------------------------------------------------------------
+
+
+def test_creates_the_repository_and_uploads_everything(snapshot, appliance):
+    assert run_publish(snapshot, appliance) == EX_OK
+    name = repo_name_for(REPO, SNAP_ID)
+    assert name in appliance.state.repositories
+    assert appliance.state.paths(name) == [
+        "Packages/bar-2.0-1.noarch.rpm",
+        "Packages/foo-1.0-1.x86_64.rpm",
+        "repodata/repomd.xml",
+    ]
+
+
+def test_uploaded_bytes_match_the_snapshot(snapshot, appliance):
+    run_publish(snapshot, appliance)
+    stored = appliance.state.assets[repo_name_for(REPO, SNAP_ID)]
+    local = (snapshot.path / "Packages" / "foo-1.0-1.x86_64.rpm").read_bytes()
+    assert stored["Packages/foo-1.0-1.x86_64.rpm"] == local
+
+
+def test_meta_is_not_published_by_default(snapshot, appliance):
+    run_publish(snapshot, appliance)
+    paths = appliance.state.paths(repo_name_for(REPO, SNAP_ID))
+    assert not any(p.startswith(".meta/") for p in paths)
+
+
+def test_with_meta_publishes_the_provenance(snapshot, appliance):
+    run_publish(snapshot, appliance, include_meta=True)
+    paths = appliance.state.paths(repo_name_for(REPO, SNAP_ID))
+    assert ".meta/run.env" in paths
+
+
+#-- idempotency and resume ----------------------------------------------------
+
+
+def test_republishing_is_a_no_op(snapshot, appliance):
+    run_publish(snapshot, appliance)
+    before = len(appliance.state.requests)
+    assert run_publish(snapshot, appliance) == EX_OK
+    puts_after = [r for r in appliance.state.requests[before:] if r[0] == "PUT"]
+    assert puts_after == []
+
+
+def test_an_interrupted_publish_resumes_where_it_stopped(snapshot, appliance):
+    # Fail the second upload, then re-run: only what is actually missing should go,
+    # which is the whole reason state is asked of Nexus rather than recorded here.
+    appliance.state.fail_upload_number = 2
+    with pytest.raises(PublishError) as caught:
+        run_publish(snapshot, appliance)
+    assert caught.value.code == 6
+
+    name = repo_name_for(REPO, SNAP_ID)
+    uploaded_before = set(appliance.state.paths(name))
+    assert len(uploaded_before) == 1          # the first one landed
+
+    appliance.state.fail_upload_number = 0
+    assert run_publish(snapshot, appliance) == EX_OK
+    assert len(appliance.state.paths(name)) == 3
+
+
+def test_an_existing_repository_is_not_recreated(snapshot, appliance):
+    name = repo_name_for(REPO, SNAP_ID)
+    appliance.state.add_repository(name)
+    run_publish(snapshot, appliance)
+    assert [r for r in appliance.state.requests if r[0] == "POST"] == []
+
+
+def test_extra_assets_in_nexus_are_left_alone(snapshot, appliance):
+    # The repository is ours by name, but deleting from it is not this tool's job.
+    name = repo_name_for(REPO, SNAP_ID)
+    appliance.state.add_repository(name)
+    appliance.state.assets[name]["Packages/stranger.rpm"] = b"x"
+    run_publish(snapshot, appliance)
+    assert "Packages/stranger.rpm" in appliance.state.paths(name)
+
+
+#-- planning and dry run ------------------------------------------------------
+
+
+def test_plan_reports_a_partial_upload(snapshot, appliance):
+    name = repo_name_for(REPO, SNAP_ID)
+    appliance.state.add_repository(name)
+    appliance.state.assets[name]["repodata/repomd.xml"] = b"<repomd/>"
+    client = Nexus(Credentials(appliance.url, appliance.state.user,
+                               appliance.state.secret))
+    plan = build_plan(client, name, local_manifest(snapshot))
+    assert plan.create is False
+    assert plan.already == 1
+    assert sorted(plan.upload) == [
+        "Packages/bar-2.0-1.noarch.rpm",
+        "Packages/foo-1.0-1.x86_64.rpm",
+    ]
+
+
+def test_dry_run_changes_nothing(snapshot, appliance, capsys):
+    assert run_publish(snapshot, appliance, dry_run=True) == EX_OK
+    assert appliance.state.repositories == {}
+    assert [r for r in appliance.state.requests if r[0] in ("PUT", "POST")] == []
+    out = capsys.readouterr().out
+    assert "upload:   3" in out
+
+
+def test_dry_run_takes_no_lock(snapshot, appliance):
+    run_publish(snapshot, appliance, dry_run=True)
+    assert not (snapshot.repodir / ".publish.lock").exists()
+
+
+def test_the_publish_lock_is_separate_from_the_sync_lock(snapshot, appliance):
+    run_publish(snapshot, appliance)
+    assert (snapshot.repodir / ".publish.lock").exists()
+    assert not (snapshot.repodir / ".lock").exists()
+
+
+def test_a_concurrent_publish_is_refused(snapshot, appliance):
+    held = external.RepoLock(snapshot.repodir / ".publish.lock")
+    held.acquire()
+    try:
+        with pytest.raises(PublishError) as caught:
+            run_publish(snapshot, appliance)
+        assert caught.value.code == EX_FS
+        assert "already running" in caught.value.message
+    finally:
+        held.release()
+
+
+def test_the_lock_is_released_so_a_second_publish_can_run(snapshot, appliance):
+    # flock is per open file description, so without an explicit release a second
+    # acquire in the same process would block on the first.  The sync tool never
+    # releases -- it wants orphans to keep the lock -- but publishing must.
+    run_publish(snapshot, appliance)
+    assert run_publish(snapshot, appliance) == EX_OK
+
+
+def test_the_lock_is_released_even_when_the_upload_fails(snapshot, appliance):
+    appliance.state.fail_upload_number = 1
+    with pytest.raises(PublishError):
+        run_publish(snapshot, appliance)
+    appliance.state.fail_upload_number = 0
+    assert run_publish(snapshot, appliance) == EX_OK

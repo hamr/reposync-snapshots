@@ -134,11 +134,15 @@ def newest_complete(repodir: Path, exclude: Optional[str] = None) -> Optional[st
     return best
 
 
-def _rpms(root: Path) -> Iterator[str]:
-    """Every .rpm under root, as a root-relative path, excluding .meta.
+def snapshot_files(root: Path, include_meta: bool = False) -> Iterator[str]:
+    """Every regular file under root, as a root-relative path.
 
     Confined to one filesystem: a snapshot is a plain tree of hardlinks and downloads
     on a single device, so anything mounted inside it is not part of the snapshot.
+
+    .meta/ is excluded by default, because it holds this tool's own bookkeeping
+    rather than repository content.  Publishing passes include_meta when asked to
+    carry the provenance across too.
     """
     root = Path(root)
     try:
@@ -146,7 +150,7 @@ def _rpms(root: Path) -> Iterator[str]:
     except OSError:
         return
     for dirpath, dirnames, filenames in os.walk(root):
-        if Path(dirpath) == root:
+        if not include_meta and Path(dirpath) == root:
             dirnames[:] = [d for d in dirnames if d != ".meta"]
         dirnames[:] = [
             d for d in dirnames
@@ -154,10 +158,14 @@ def _rpms(root: Path) -> Iterator[str]:
             and _same_device(os.path.join(dirpath, d), device)
         ]
         for name in filenames:
-            if name.endswith(".rpm"):
-                full = os.path.join(dirpath, name)
-                if _same_device(full, device):
-                    yield os.path.relpath(full, root)
+            full = os.path.join(dirpath, name)
+            if _same_device(full, device):
+                yield os.path.relpath(full, root)
+
+
+def _rpms(root: Path) -> Iterator[str]:
+    """Every .rpm under root, as a root-relative path, excluding .meta."""
+    return (path for path in snapshot_files(root) if path.endswith(".rpm"))
 
 
 def _same_device(path: str, device: int) -> bool:

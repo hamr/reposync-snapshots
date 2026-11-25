@@ -10,10 +10,11 @@ import os
 
 __all__ = [
     "EX_OK", "EX_USAGE", "EX_REPOSYNC", "EX_CREATEREPO", "EX_FS", "EX_STATE",
-    "GROUP", "UMASK", "umask_value",
+    "EX_NEXUS", "GROUP", "UMASK", "umask_value",
 ]
 
 #-- exit codes ----------------------------------------------------------------
+# Shared by both entry points, so a code means the same thing whichever ran.
 
 EX_OK = 0
 EX_USAGE = 1
@@ -21,6 +22,7 @@ EX_REPOSYNC = 2
 EX_CREATEREPO = 3
 EX_FS = 4
 EX_STATE = 5
+EX_NEXUS = 6        # reposync-publish only: the appliance or the transport refused
 
 #-- ownership defaults --------------------------------------------------------
 # Snapshots are managed by a team, not one account, so everything this package

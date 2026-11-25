@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+#
+# reposync-publish -- push one complete snapshot to a Nexus raw repository.
+#
+# Entry point only.  The package sits beside this file, so running this script puts
+# its directory on sys.path and the import resolves without any path juggling.
+#
+# Separate from reposync-snapshot deliberately: publishing acts on a snapshot that
+# already exists, must not touch its status when an upload fails, must not hold the
+# sync lock, and needs credentials the cron sync has no business holding.
+#
+# Requires python3 3.9+ and nothing else.  Credentials come from NEXUS_URL,
+# NEXUS_USER and NEXUS_TOKEN (or NEXUS_PASSWORD).
+
+import sys
+
+from reposync_snapshot.publish_cli import main
+
+if __name__ == "__main__":
+    sys.exit(main())

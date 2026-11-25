@@ -1,0 +1,168 @@
+"""A minimal Sonatype Nexus client, stdlib only.
+
+urllib rather than requests: the README promises "python3 3.9 or newer -- stdlib
+only, nothing to install", and a publisher is not a good enough reason to give that
+up.  Only four operations are needed, none of them exotic.
+
+Raw repositories, not yum.  A raw repo serves back exactly the bytes PUT to it, so a
+published snapshot is byte-identical to the local one -- our createrepo_c metadata
+included.  A yum hosted repo would regenerate its own, adding a third generation to
+the chain and making "is Nexus the same as snapshot 2026-11-20.1?" unanswerable by
+comparison.
+"""
+
+import base64
+import json
+import os
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterator, Optional
+
+# Nexus rejects names outside this shape with a 400 that does not say which part
+# offended.  Checking first lets us name the offender instead.
+REPO_NAME_RE = re.compile(r"^[a-zA-Z0-9\-][a-zA-Z0-9_\-.]*$")
+
+ASSETS_PAGE = "/service/rest/v1/assets"
+RAW_HOSTED = "/service/rest/v1/repositories/raw/hosted"
+REPOSITORIES = "/service/rest/v1/repositories"
+
+
+class NexusError(Exception):
+    """Anything the appliance or the transport refused."""
+
+
+@dataclass
+class Credentials:
+    url: str
+    user: str
+    secret: str
+
+    @classmethod
+    def from_environment(cls) -> "Credentials":
+        """NEXUS_URL, NEXUS_USER, and NEXUS_TOKEN or NEXUS_PASSWORD.
+
+        Environment rather than a file under $ROOT: that tree is group-writable by
+        design, and the documented ownership remediation would widen a secret left
+        in it.
+        """
+        url = os.environ.get("NEXUS_URL", "").strip()
+        user = os.environ.get("NEXUS_USER", "").strip()
+        secret = (os.environ.get("NEXUS_TOKEN")
+                  or os.environ.get("NEXUS_PASSWORD") or "").strip()
+        missing = [
+            name for name, value in
+            [("NEXUS_URL", url), ("NEXUS_USER", user),
+             ("NEXUS_TOKEN or NEXUS_PASSWORD", secret)]
+            if not value
+        ]
+        if missing:
+            raise NexusError("not set in the environment: " + ", ".join(missing))
+        return cls(url=url, user=user, secret=secret)
+
+
+def valid_repo_name(name: str) -> bool:
+    return bool(REPO_NAME_RE.match(name))
+
+
+class Nexus:
+    """The four operations publishing needs."""
+
+    def __init__(self, creds: Credentials, timeout: int = 120):
+        # rstrip so a base URL given with or without a trailing slash behaves the
+        # same; every path below starts with one.
+        self.base = creds.url.rstrip("/")
+        self.timeout = timeout
+        token = base64.b64encode(f"{creds.user}:{creds.secret}".encode()).decode()
+        self._auth = f"Basic {token}"
+
+    #-- plumbing --------------------------------------------------------------
+
+    def _request(self, method: str, path: str, *, data=None, length: Optional[int] = None,
+                 content_type: Optional[str] = None):
+        url = self.base + path
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("Authorization", self._auth)
+        req.add_header("Accept", "application/json")
+        if content_type:
+            req.add_header("Content-Type", content_type)
+        if length is not None:
+            # Set explicitly so urllib streams the file object instead of reading a
+            # whole RPM into memory to discover its size.
+            req.add_header("Content-Length", str(length))
+        try:
+            return urllib.request.urlopen(req, timeout=self.timeout)
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode(errors="replace").strip()
+            raise NexusError(
+                f"{method} {path} -> {exc.code} {exc.reason}"
+                + (f": {body[:300]}" if body else "")
+            )
+        except urllib.error.URLError as exc:
+            raise NexusError(f"{method} {path} -> {exc.reason}")
+
+    def _get_json(self, path: str):
+        with self._request("GET", path) as response:
+            return json.loads(response.read().decode())
+
+    #-- operations ------------------------------------------------------------
+
+    def repository_exists(self, name: str) -> bool:
+        for repo in self._get_json(REPOSITORIES):
+            if repo.get("name") == name:
+                return True
+        return False
+
+    def create_raw_hosted(self, name: str, blob_store: str = "default") -> None:
+        """Create a raw hosted repo.  Needs nx-repository-admin on the credential."""
+        body = json.dumps({
+            "name": name,
+            "online": True,
+            "storage": {
+                "blobStoreName": blob_store,
+                "strictContentTypeValidation": False,
+                "writePolicy": "ALLOW_ONCE",
+            },
+        }).encode()
+        self._request("POST", RAW_HOSTED, data=body, length=len(body),
+                      content_type="application/json").close()
+
+    def assets(self, repository: str) -> Iterator[str]:
+        """Every asset path in a repository, following continuationToken to the end.
+
+        Paths come back with a leading slash; it is stripped so they compare
+        directly against snapshot-relative paths.
+        """
+        token = None
+        while True:
+            query = {"repository": repository}
+            if token:
+                query["continuationToken"] = token
+            page = self._get_json(f"{ASSETS_PAGE}?{urllib.parse.urlencode(query)}")
+            for item in page.get("items", []):
+                path = item.get("path", "")
+                yield path[1:] if path.startswith("/") else path
+            token = page.get("continuationToken")
+            if not token:
+                return
+
+    def upload(self, repository: str, relpath: str, source: Path) -> None:
+        """PUT one file, streamed.
+
+        Each path segment is quoted separately so '/' keeps its meaning while
+        anything odd inside a filename does not.
+        """
+        quoted = "/".join(urllib.parse.quote(part, safe="")
+                          for part in relpath.split("/"))
+        size = source.stat().st_size
+        with open(source, "rb") as handle:
+            self._request(
+                "PUT",
+                f"/repository/{urllib.parse.quote(repository, safe='')}/{quoted}",
+                data=handle,
+                length=size,
+                content_type="application/octet-stream",
+            ).close()

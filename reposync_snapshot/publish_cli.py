@@ -1,0 +1,154 @@
+"""Argument parsing for reposync-publish.
+
+Mirrors cli.py: the usage text is emitted verbatim rather than generated, argparse
+parses only, and usage errors exit 1 rather than argparse's 2.  Keeping the two
+entry points shaped alike matters more than saving the duplication.
+"""
+
+import argparse
+import os
+import sys
+from dataclasses import dataclass
+from typing import NoReturn, Optional
+
+from . import EX_FS, EX_NEXUS, EX_OK, EX_STATE, EX_USAGE
+
+
+def usage_text(prog: str) -> str:
+    return f"""\
+Usage: {prog} [options] REPOID
+
+Publish one complete snapshot to a Nexus raw repository, one repository per
+snapshot, named REPOID-SNAPSHOT by default.
+
+Options:
+  -s, --snapshot ID   snapshot to publish (required; there is no default)
+      --repo-name NAME
+                      Nexus repository to use instead of the derived name
+      --blob-store NAME
+                      blob store for a repository this creates (default: default)
+      --with-meta     publish .meta/ as well, including upstream's signed metadata
+  -r, --root DIR      project root (default: directory containing this script)
+      --snapshot-root DIR
+                      where snapshot trees live (default: ROOT/snapshots)
+  -n, --dry-run       report what would be created and uploaded; change nothing
+  -q, --quiet         only report problems
+  -h, --help          this message
+
+Credentials:
+  Read from the environment, never from a file under ROOT -- that tree is
+  group-writable by design, and the ownership remediation would widen a secret
+  left in it.
+
+    NEXUS_URL                      base URL of the appliance
+    NEXUS_USER                     account name
+    NEXUS_TOKEN or NEXUS_PASSWORD  token preferred
+
+  Creating a repository needs nx-repository-admin on that account.  Uploading
+  alone does not.
+
+Re-running is safe: what has already been uploaded is asked of Nexus rather than
+recorded here, so an interrupted publish resumes and a finished one is a no-op.
+
+Exit status:
+  0  success, including "already published, nothing to do"
+  {EX_USAGE}  usage or preflight error
+  {EX_FS}  filesystem error, including a snapshot that no longer matches rpms.list
+  {EX_STATE}  snapshot is not complete, so cannot be published
+  {EX_NEXUS}  Nexus refused, or could not be reached
+"""
+
+
+@dataclass
+class PublishOptions:
+    repoid: str = ""
+    snapshot_id: str = ""
+    repo_name: Optional[str] = None
+    blob_store: str = "default"
+    with_meta: bool = False
+    root: Optional[str] = None
+    snapshot_root: Optional[str] = None
+    dry_run: bool = False
+    quiet: bool = False
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        sys.stderr.write(usage_text(self.prog))
+        sys.stderr.write(f"{self.prog}: {message}\n")
+        raise SystemExit(EX_USAGE)
+
+
+def _build_parser(prog: str) -> _Parser:
+    p = _Parser(prog=prog, add_help=False)
+    p.add_argument("-s", "--snapshot", dest="snapshot_id", metavar="ID")
+    p.add_argument("--repo-name", dest="repo_name", metavar="NAME")
+    p.add_argument("--blob-store", dest="blob_store", default="default", metavar="NAME")
+    p.add_argument("--with-meta", dest="with_meta", action="store_true")
+    p.add_argument("-r", "--root", metavar="DIR")
+    p.add_argument("--snapshot-root", dest="snapshot_root", metavar="DIR")
+    p.add_argument("-n", "--dry-run", dest="dry_run", action="store_true")
+    p.add_argument("-q", "--quiet", action="store_true")
+    p.add_argument("-h", "--help", action="store_true", dest="want_help")
+    p.add_argument("positionals", nargs="*")
+    return p
+
+
+def die(prog: str, code: int, message: str) -> NoReturn:
+    sys.stderr.write(f"{prog}: {message}\n")
+    raise SystemExit(code)
+
+
+def parse_args(argv: list[str], prog: str) -> PublishOptions:
+    parser = _build_parser(prog)
+    ns, extra = parser.parse_known_args(argv)
+    if extra:
+        sys.stderr.write(usage_text(prog))
+        die(prog, EX_USAGE, f"unknown option: {extra[0]}")
+
+    if ns.want_help:
+        sys.stdout.write(usage_text(prog))
+        raise SystemExit(EX_OK)
+
+    if not ns.positionals:
+        sys.stderr.write(usage_text(prog))
+        raise SystemExit(EX_USAGE)
+
+    repoid, *rest = ns.positionals
+    if rest:
+        die(prog, EX_USAGE, f"takes exactly one REPOID (got extra: {' '.join(rest)})")
+    if not _valid_repoid(repoid):
+        die(prog, EX_USAGE, f"invalid repo id: {repoid}")
+
+    # Required rather than defaulted: only selected snapshots are published, so an
+    # accidental publish is the failure worth preventing.
+    if not ns.snapshot_id:
+        die(prog, EX_USAGE, "--snapshot is required; name the snapshot to publish")
+
+    return PublishOptions(
+        repoid=repoid,
+        snapshot_id=ns.snapshot_id,
+        repo_name=ns.repo_name,
+        blob_store=ns.blob_store,
+        with_meta=ns.with_meta,
+        root=ns.root,
+        snapshot_root=ns.snapshot_root,
+        dry_run=ns.dry_run,
+        quiet=ns.quiet,
+    )
+
+
+def _valid_repoid(repoid: str) -> bool:
+    return repoid != "" and all(
+        c.isascii() and (c.isalnum() or c in "._-") for c in repoid
+    )
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    prog = os.path.basename(sys.argv[0])
+    opts = parse_args(argv, prog)
+
+    from .publish_run import run
+
+    return run(opts, prog)
