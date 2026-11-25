@@ -152,12 +152,15 @@ class Nexus:
         self._request("POST", RAW_HOSTED, data=body, length=len(body),
                       content_type="application/json").close()
 
-    def assets(self, repository: str) -> Iterator[str]:
-        """Every asset path in a repository, following continuationToken to the end.
+    def asset_ids(self, repository: str) -> dict[str, str]:
+        """Map of asset path to asset id, following continuationToken to the end.
 
         Paths come back with a leading slash; it is stripped so they compare
-        directly against snapshot-relative paths.
+        directly against snapshot-relative paths.  The ids are only needed by
+        --clobber, but they arrive in the same response, so there is nothing to
+        save by asking for paths alone.
         """
+        found: dict[str, str] = {}
         token = None
         while True:
             query = {"repository": repository}
@@ -166,10 +169,24 @@ class Nexus:
             page = self._get_json(f"{ASSETS_PAGE}?{urllib.parse.urlencode(query)}")
             for item in page.get("items", []):
                 path = item.get("path", "")
-                yield path[1:] if path.startswith("/") else path
+                found[path[1:] if path.startswith("/") else path] = item.get("id", "")
             token = page.get("continuationToken")
             if not token:
-                return
+                return found
+
+    def assets(self, repository: str) -> Iterator[str]:
+        """Every asset path in a repository."""
+        return iter(self.asset_ids(repository))
+
+    def delete_asset(self, asset_id: str) -> None:
+        """Remove one asset.
+
+        Only reached via --clobber.  The write policy is ALLOW_ONCE, so an asset
+        cannot be overwritten in place -- replacing one means deleting it first.
+        """
+        self._request(
+            "DELETE", f"{ASSETS_PAGE}/{urllib.parse.quote(asset_id, safe='')}"
+        ).close()
 
     def upload(self, repository: str, relpath: str, source: Path) -> None:
         """PUT one file, streamed.

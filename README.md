@@ -313,8 +313,9 @@ Publishing is done as `admin`, which is why `NEXUS_USER` has that default and
 covers every privilege. Worth recording what the tool actually needs, should a narrower account ever be wanted: **write**
 on the repository contents to upload (`nx-repository-view-…`), and **create** on raw
 hosted repositories (`nx-repository-admin-…`), because repo-per-snapshot means every
-publish makes one. It never deletes a repository or an asset, so nothing beyond
-those two is required.
+publish makes one. It never deletes a *repository*; it deletes an *asset* only
+under `--clobber`, which therefore also wants **delete** on the repository
+contents. Without that privilege everything works except `--clobber`.
 
 ### Why raw and not yum
 
@@ -343,6 +344,7 @@ there.
 | Checks the tree against `.meta/rpms.list` | catches a snapshot that changed after it completed, before that gets copied into Nexus — costs a walk, no hashing |
 | Takes `snapshots/<repoid>/.publish.lock` | its own lock, so two publishes cannot collide and publishing never blocks a sync |
 | Asks Nexus what it already holds | no local record to drift; an interrupted upload resumes and a finished one is a no-op |
+| `--clobber` re-uploads everything | for a repository left doubtful, since an ordinary re-run trusts what is already there |
 | Creates the repository if absent | then uploads only what is missing |
 
 The whole snapshot is published, `.meta/` included, so the Nexus copy is
@@ -360,6 +362,7 @@ by name, but deleting from it is not this tool's job.
 | `-s, --snapshot ID` | Snapshot to publish. **Required.** |
 | `--repo-name NAME` | Use this Nexus repository instead of the derived name. |
 | `--nexus-url URL` | Base URL of the appliance; overrides `NEXUS_URL`. |
+| `--clobber` | Re-upload every file, deleting any already present. See below. |
 | `-r, --root DIR`, `--snapshot-root DIR` | As `reposync-snapshot`. |
 | `-n, --dry-run` | Report what would be created and uploaded; change nothing. |
 | `-q, --quiet` | Only report problems. |
@@ -367,6 +370,25 @@ by name, but deleting from it is not this tool's job.
 Exit codes extend the sync tool's rather than reinterpreting them: `1` usage or
 preflight, `4` filesystem including a snapshot that no longer matches its
 `rpms.list`, `5` snapshot not `complete`, and `6` for Nexus or transport errors.
+
+### When a re-run is not enough
+
+An ordinary re-run uploads what is missing and trusts what is already there. That
+is right almost always, and it is what makes an interrupted publish resume for
+free. It is wrong when the thing already there is not what the snapshot says —
+then the path is present, so every future run skips it, and the wrong bytes stay
+forever.
+
+`--clobber` is the way out: every file in the manifest is uploaded, and any that
+already exists is **deleted first**. The delete is not optional. Repositories are
+created with `writePolicy: ALLOW_ONCE`, which permits creating an asset but not
+updating one, so a plain re-upload is refused by Nexus. That write policy is
+deliberate — a published snapshot should not quietly change — and `--clobber` is
+the explicit, named exception to it.
+
+Assets in the repository that are *not* in the snapshot are left alone either way.
+The repository is ours by name, but deciding what else may live in it is not this
+tool's job.
 
 ### The blob store must exist first
 
@@ -619,7 +641,7 @@ above.
 There are two suites, and they do different jobs. Run both.
 
 ```sh
-pytest                      # unit: 206 cases, the logic in isolation
+pytest                      # unit: 213 cases, the logic in isolation
 tests/smoke.sh              # end-to-end: 151 assertions against the real CLI
 ```
 

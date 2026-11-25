@@ -11,6 +11,11 @@ Implements only what reposync-publish touches:
     POST /service/rest/v1/repositories/raw/hosted   create one
     GET  /service/rest/v1/assets?repository=&...    list assets, paginated
     PUT  /repository/<repo>/<path>                  upload one file
+    DELETE /service/rest/v1/assets/<id>             remove one asset
+
+Write policy is modelled too: repositories are created ALLOW_ONCE, so a PUT over an
+existing asset is refused.  Without that the --clobber tests would pass whether or
+not the client deleted first, which is the only interesting thing about them.
 """
 
 import json
@@ -52,6 +57,18 @@ class FakeNexusState:
 
     def paths(self, name: str) -> list[str]:
         return sorted(self.assets.get(name, {}))
+
+    def asset_id(self, repository: str, path: str) -> str:
+        """Opaque, as Nexus's are -- so nothing can quietly assume id == path."""
+        import base64
+        return base64.urlsafe_b64encode(f"{repository}:{path}".encode()).decode()
+
+    def find_asset(self, asset_id: str):
+        for repository, held in self.assets.items():
+            for path in held:
+                if self.asset_id(repository, path) == asset_id:
+                    return repository, path
+        return None
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -108,7 +125,8 @@ class _Handler(BaseHTTPRequestHandler):
             page = paths[start:start + PAGE_SIZE]
             nxt = start + PAGE_SIZE
             return self._send(200, {
-                "items": [{"path": "/" + p, "id": p} for p in page],
+                "items": [{"path": "/" + p, "id": self.state.asset_id(name, p)}
+                          for p in page],
                 # Pagination is deliberately exercised: PAGE_SIZE is small so any
                 # realistic manifest spans several pages.
                 "continuationToken": str(nxt) if nxt < len(paths) else None,
@@ -159,6 +177,12 @@ class _Handler(BaseHTTPRequestHandler):
             self.rfile.read(int(self.headers.get("Content-Length", 0)))
             return self._send(self.state.fail_upload_status, {"message": "boom"})
 
+        if relpath in self.state.assets[name]:
+            # writePolicy ALLOW_ONCE: create yes, update no.
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            return self._send(400, {"message":
+                "Repository does not allow updating assets: " + name})
+
         length = self.headers.get("Content-Length")
         if length is None:
             # The client must always send one; without it urllib would buffer a
@@ -166,6 +190,27 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(411, {"message": "Content-Length required"})
         self.state.assets[name][relpath] = self.rfile.read(int(length))
         return self._send(201)
+
+
+def _add_delete(cls):
+    def do_DELETE(self):
+        self.state.requests.append(("DELETE", self.path))
+        if not self._authorised():
+            return self._send(401, {"message": "unauthorised"})
+        prefix = "/service/rest/v1/assets/"
+        if not self.path.startswith(prefix):
+            return self._send(404, {"message": "not found"})
+        found = self.state.find_asset(urllib.parse.unquote(self.path[len(prefix):]))
+        if found is None:
+            return self._send(404, {"message": "no such asset"})
+        repository, path = found
+        del self.state.assets[repository][path]
+        return self._send(204)
+    cls.do_DELETE = do_DELETE
+    return cls
+
+
+_add_delete(_Handler)
 
 
 class FakeNexus:

@@ -27,6 +27,9 @@ Options:
       --repo-name NAME
                       Nexus repository to use instead of the derived name
       --nexus-url URL base URL of the appliance; overrides NEXUS_URL
+      --clobber       re-upload every file, deleting any that is already there.
+                      For a repository left doubtful by an interrupted publish;
+                      an ordinary re-run only uploads what is missing.
   -r, --root DIR      project root (default: directory containing this script)
       --snapshot-root DIR
                       where snapshot trees live (default: ROOT/snapshots)
@@ -50,8 +53,9 @@ Credentials:
   rather than after the snapshot has been walked twice.
 
   The account needs write on the repository contents to upload, and create on
-  raw hosted repositories, since every publish makes one.  Nothing is ever
-  deleted, so no further privilege is required.
+  raw hosted repositories, since every publish makes one.  A repository is
+  never deleted; an asset is deleted only by --clobber, which therefore also
+  wants delete on the repository contents.
 
 The nersc-sdr blob store must already exist; this does not create one, and
 says how if it is missing.
@@ -61,6 +65,8 @@ byte-identical to the local one and carries upstream's signed metadata with it.
 
 Re-running is safe: what has already been uploaded is asked of Nexus rather than
 recorded here, so an interrupted publish resumes and a finished one is a no-op.
+That trusts what is already there to be correct, which is the usual case.  Use
+--clobber when it might not be -- it replaces every file rather than skipping.
 
 Exit status:
   0  success, including "already published, nothing to do"
@@ -77,6 +83,7 @@ class PublishOptions:
     snapshot_id: str = ""
     repo_name: Optional[str] = None
     nexus_url: Optional[str] = None
+    clobber: bool = False
     root: Optional[str] = None
     snapshot_root: Optional[str] = None
     dry_run: bool = False
@@ -95,6 +102,7 @@ def _build_parser(prog: str) -> _Parser:
     p.add_argument("-s", "--snapshot", dest="snapshot_id", metavar="ID")
     p.add_argument("--repo-name", dest="repo_name", metavar="NAME")
     p.add_argument("--nexus-url", dest="nexus_url", metavar="URL")
+    p.add_argument("--clobber", action="store_true")
     p.add_argument("-r", "--root", metavar="DIR")
     p.add_argument("--snapshot-root", dest="snapshot_root", metavar="DIR")
     p.add_argument("-n", "--dry-run", dest="dry_run", action="store_true")
@@ -140,6 +148,7 @@ def parse_args(argv: list[str], prog: str) -> PublishOptions:
         snapshot_id=ns.snapshot_id,
         repo_name=ns.repo_name,
         nexus_url=ns.nexus_url,
+        clobber=ns.clobber,
         root=ns.root,
         snapshot_root=ns.snapshot_root,
         dry_run=ns.dry_run,

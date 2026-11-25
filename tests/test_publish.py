@@ -20,7 +20,7 @@ from reposync_snapshot.publish import (
     publish,
     repo_name_for,
 )
-from reposync_snapshot.nexus import Credentials, Nexus
+from reposync_snapshot.nexus import Credentials, Nexus, NexusError
 from reposync_snapshot.snapshot import Snapshot, write_rpm_list
 
 from fake_nexus import FakeNexus
@@ -59,6 +59,7 @@ def run_publish(snap, appliance, **kw):
     options = dict(
         repository=repo_name_for(REPO, SNAP_ID),
         nexus_url=None,
+        clobber=False,
         dry_run=False,
         lockfile=snap.repodir / ".publish.lock",
         say=lambda _m: None,
@@ -296,6 +297,79 @@ def test_extra_assets_in_nexus_are_left_alone(snapshot, appliance):
     appliance.state.assets[name]["Packages/stranger.rpm"] = b"x"
     run_publish(snapshot, appliance)
     assert "Packages/stranger.rpm" in appliance.state.paths(name)
+
+
+#-- --clobber -----------------------------------------------------------------
+
+
+def test_allow_once_really_does_refuse_a_plain_reupload(snapshot, appliance):
+    # The premise of --clobber.  If this ever stops failing, deleting first has
+    # become unnecessary and the flag is doing pointless work.
+    run_publish(snapshot, appliance)
+    client = Nexus(Credentials(appliance.url, appliance.state.user,
+                               appliance.state.secret))
+    with pytest.raises(NexusError, match="updating assets"):
+        client.upload(repo_name_for(REPO, SNAP_ID), "Packages/foo-1.0-1.x86_64.rpm",
+                      snapshot.path / "Packages" / "foo-1.0-1.x86_64.rpm")
+
+
+def test_clobber_replaces_every_file(snapshot, appliance):
+    run_publish(snapshot, appliance)
+    name = repo_name_for(REPO, SNAP_ID)
+    before = len(appliance.state.paths(name))
+
+    assert run_publish(snapshot, appliance, clobber=True) == EX_OK
+    assert len(appliance.state.paths(name)) == before
+    deletes = [r for r in appliance.state.requests if r[0] == "DELETE"]
+    assert len(deletes) == before
+
+
+def test_clobber_fixes_wrong_content(snapshot, appliance):
+    # What the flag is for: Nexus holds something that is not what the snapshot
+    # says.  An ordinary re-run would skip it forever, since the path is present.
+    name = repo_name_for(REPO, SNAP_ID)
+    run_publish(snapshot, appliance)
+    appliance.state.assets[name]["Packages/foo-1.0-1.x86_64.rpm"] = b"truncated"
+
+    assert run_publish(snapshot, appliance) == EX_OK          # no-op, as designed
+    assert appliance.state.assets[name]["Packages/foo-1.0-1.x86_64.rpm"] == b"truncated"
+
+    assert run_publish(snapshot, appliance, clobber=True) == EX_OK
+    assert appliance.state.assets[name]["Packages/foo-1.0-1.x86_64.rpm"] == (
+        snapshot.path / "Packages" / "foo-1.0-1.x86_64.rpm"
+    ).read_bytes()
+
+
+def test_clobber_on_a_new_repository_deletes_nothing(snapshot, appliance):
+    assert run_publish(snapshot, appliance, clobber=True) == EX_OK
+    assert [r for r in appliance.state.requests if r[0] == "DELETE"] == []
+
+
+def test_clobber_still_leaves_strangers_alone(snapshot, appliance):
+    name = repo_name_for(REPO, SNAP_ID)
+    appliance.state.add_repository(name)
+    appliance.state.assets[name]["Packages/stranger.rpm"] = b"x"
+    run_publish(snapshot, appliance, clobber=True)
+    assert "Packages/stranger.rpm" in appliance.state.paths(name)
+
+
+def test_clobber_resumes_too(snapshot, appliance):
+    # A --clobber run that dies partway must itself be re-runnable.
+    appliance.state.fail_upload_number = 2
+    with pytest.raises(PublishError):
+        run_publish(snapshot, appliance, clobber=True)
+    appliance.state.fail_upload_number = 0
+    assert run_publish(snapshot, appliance, clobber=True) == EX_OK
+    assert len(appliance.state.paths(repo_name_for(REPO, SNAP_ID))) == 6
+
+
+def test_dry_run_reports_what_clobber_would_replace(snapshot, appliance, capsys):
+    run_publish(snapshot, appliance)
+    capsys.readouterr()
+    run_publish(snapshot, appliance, clobber=True, dry_run=True)
+    out = capsys.readouterr().out
+    assert "upload:   6" in out
+    assert "replace:  6 existing asset(s) removed first" in out
 
 
 #-- planning and dry run ------------------------------------------------------

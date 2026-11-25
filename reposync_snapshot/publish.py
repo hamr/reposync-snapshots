@@ -36,6 +36,10 @@ class Plan:
     create: bool
     upload: list[str] = field(default_factory=list)
     already: int = 0
+    # path -> asset id, for files --clobber must remove before re-uploading.  The
+    # repository's write policy is ALLOW_ONCE, so an existing asset cannot be
+    # overwritten; replacing one means deleting it first.
+    replace: dict[str, str] = field(default_factory=dict)
 
 
 def repo_name_for(repoid: str, snap_id: str) -> str:
@@ -139,19 +143,33 @@ def check_intact(snap: Snapshot) -> None:
         )
 
 
-def build_plan(nexus: Nexus, repository: str, manifest: list[str]) -> Plan:
+def build_plan(
+    nexus: Nexus, repository: str, manifest: list[str], clobber: bool = False
+) -> Plan:
     """Diff the manifest against what Nexus already holds.
 
-    An asset in Nexus that is not in the manifest is left alone and not reported as
-    an error: the repository is ours by name, but deleting from it is not this
-    tool's job.
+    An asset in Nexus that is not in the manifest is left alone, with or without
+    --clobber, and not reported as an error: the repository is ours by name, but
+    deciding what else may live in it is not this tool's job.
+
+    With clobber, nothing counts as already present -- every file in the manifest
+    is uploaded, and any that exists is deleted first.
     """
-    if nexus.repository_exists(repository):
-        remote = set(nexus.assets(repository))
-        missing = [path for path in manifest if path not in remote]
-        return Plan(repository, create=False, upload=missing,
-                    already=len(manifest) - len(missing))
-    return Plan(repository, create=True, upload=list(manifest))
+    if not nexus.repository_exists(repository):
+        return Plan(repository, create=True, upload=list(manifest))
+
+    remote = nexus.asset_ids(repository)
+    if clobber:
+        return Plan(
+            repository,
+            create=False,
+            upload=list(manifest),
+            replace={path: remote[path] for path in manifest if path in remote},
+        )
+
+    missing = [path for path in manifest if path not in remote]
+    return Plan(repository, create=False, upload=missing,
+                already=len(manifest) - len(missing))
 
 
 def execute(
@@ -164,6 +182,11 @@ def execute(
         say(f"creating raw repository {plan.repository}")
         nexus.create_raw_hosted(plan.repository)
 
+    if plan.replace:
+        say(f"removing {len(plan.replace)} existing asset(s) to re-upload")
+        for asset_id in plan.replace.values():
+            nexus.delete_asset(asset_id)
+
     total = len(plan.upload)
     for index, relpath in enumerate(plan.upload, start=1):
         nexus.upload(plan.repository, relpath, snap.path / relpath)
@@ -175,6 +198,7 @@ def publish(
     snap: Snapshot,
     repository: str,
     nexus_url: Optional[str],
+    clobber: bool,
     dry_run: bool,
     lockfile: Path,
     say: Callable[[str], None],
@@ -208,7 +232,7 @@ def publish(
     if dry_run:
         # No lock: a dry run only reads, and must leave nothing behind.
         try:
-            plan = build_plan(nexus, repository, manifest)
+            plan = build_plan(nexus, repository, manifest, clobber)
         except NexusError as exc:
             raise PublishError(EX_NEXUS, str(exc))
         print(f"nexus:    {creds.url}")
@@ -217,6 +241,7 @@ def publish(
         print(f"snapshot: {snap.path}")
         print(f"files:    {len(manifest)}")
         print(f"upload:   {len(plan.upload)}")
+        print(f"replace:  {len(plan.replace)} existing asset(s) removed first")
         print(f"skip:     {plan.already} already present")
         return EX_OK
 
@@ -233,7 +258,7 @@ def publish(
 
     try:
         try:
-            plan = build_plan(nexus, repository, manifest)
+            plan = build_plan(nexus, repository, manifest, clobber)
         except NexusError as exc:
             raise PublishError(EX_NEXUS, str(exc))
 
@@ -249,7 +274,8 @@ def publish(
 
         say(
             f"published {snap.repoid}/{snap.snap_id} to {plan.repository} "
-            f"({len(plan.upload)} uploaded, {plan.already} already present)"
+            f"({len(plan.upload)} uploaded, {len(plan.replace)} replaced, "
+            f"{plan.already} already present)"
         )
         return EX_OK
     finally:
