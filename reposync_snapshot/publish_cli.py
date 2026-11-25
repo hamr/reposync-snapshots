@@ -27,6 +27,7 @@ Options:
                       Nexus repository to use instead of the derived name
       --blob-store NAME
                       blob store for a repository this creates (default: default)
+      --nexus-url URL base URL of the appliance; overrides NEXUS_URL
   -r, --root DIR      project root (default: directory containing this script)
       --snapshot-root DIR
                       where snapshot trees live (default: ROOT/snapshots)
@@ -39,12 +40,15 @@ Credentials:
   group-writable by design, and the ownership remediation would widen a secret
   left in it.
 
-    NEXUS_URL    base URL of the appliance          (required)
-    NEXUS_TOKEN  token for that account              (required)
-    NEXUS_USER   account name                        (default: admin)
+    NEXUS_URL    base URL of the appliance     (required, or --nexus-url)
+    NEXUS_TOKEN  token for that account        (required)
+    NEXUS_USER   account name                  (default: admin)
 
-  Both required variables are checked before anything else, so a missing token
-  fails immediately rather than after the snapshot has been walked twice.
+  The token has no command-line equivalent on purpose: arguments are visible
+  to anyone who can run ps.
+
+  Both are checked before anything else, so a missing token fails immediately
+  rather than after the snapshot has been walked twice.
 
   The account needs write on the repository contents to upload, and create on
   raw hosted repositories, since every publish makes one.  Nothing is ever
@@ -71,6 +75,7 @@ class PublishOptions:
     snapshot_id: str = ""
     repo_name: Optional[str] = None
     blob_store: str = "default"
+    nexus_url: Optional[str] = None
     root: Optional[str] = None
     snapshot_root: Optional[str] = None
     dry_run: bool = False
@@ -89,6 +94,7 @@ def _build_parser(prog: str) -> _Parser:
     p.add_argument("-s", "--snapshot", dest="snapshot_id", metavar="ID")
     p.add_argument("--repo-name", dest="repo_name", metavar="NAME")
     p.add_argument("--blob-store", dest="blob_store", default="default", metavar="NAME")
+    p.add_argument("--nexus-url", dest="nexus_url", metavar="URL")
     p.add_argument("-r", "--root", metavar="DIR")
     p.add_argument("--snapshot-root", dest="snapshot_root", metavar="DIR")
     p.add_argument("-n", "--dry-run", dest="dry_run", action="store_true")
@@ -134,6 +140,7 @@ def parse_args(argv: list[str], prog: str) -> PublishOptions:
         snapshot_id=ns.snapshot_id,
         repo_name=ns.repo_name,
         blob_store=ns.blob_store,
+        nexus_url=ns.nexus_url,
         root=ns.root,
         snapshot_root=ns.snapshot_root,
         dry_run=ns.dry_run,

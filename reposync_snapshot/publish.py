@@ -11,7 +11,7 @@ cannot drift and makes an interrupted upload resume by itself.
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Optional
 
 from . import EX_FS, EX_NEXUS, EX_OK, EX_STATE, EX_USAGE
 from . import external
@@ -131,6 +131,7 @@ def publish(
     snap: Snapshot,
     repository: str,
     blob_store: str,
+    nexus_url: Optional[str],
     dry_run: bool,
     lockfile: Path,
     say: Callable[[str], None],
@@ -141,7 +142,7 @@ def publish(
     # snapshot -- on a few thousand packages that is a noticeable wait to sit
     # through only to be told NEXUS_TOKEN was never set.
     try:
-        creds = Credentials.from_environment()
+        creds = Credentials.resolve(nexus_url)
     except NexusError as exc:
         raise PublishError(EX_USAGE, str(exc))
     nexus = Nexus(creds)
@@ -165,6 +166,7 @@ def publish(
             plan = build_plan(nexus, repository, manifest)
         except NexusError as exc:
             raise PublishError(EX_NEXUS, str(exc))
+        print(f"nexus:    {creds.url}")
         print(f"repo:     {plan.repository}")
         print(f"create:   {'yes' if plan.create else 'no (exists)'}")
         print(f"snapshot: {snap.path}")

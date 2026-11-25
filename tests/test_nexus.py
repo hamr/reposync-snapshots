@@ -33,11 +33,11 @@ def nexus():
 #-- credentials ---------------------------------------------------------------
 
 
-def test_credentials_from_environment(monkeypatch):
+def test_credentials_from_the_environment(monkeypatch):
     monkeypatch.setenv("NEXUS_URL", "https://n.example/")
     monkeypatch.setenv("NEXUS_USER", "svc")
     monkeypatch.setenv("NEXUS_TOKEN", "tok")
-    creds = Credentials.from_environment()
+    creds = Credentials.resolve()
     assert (creds.url, creds.user, creds.secret) == ("https://n.example/", "svc", "tok")
 
 
@@ -45,32 +45,67 @@ def test_user_defaults_to_admin(monkeypatch):
     monkeypatch.setenv("NEXUS_URL", "https://n.example")
     monkeypatch.delenv("NEXUS_USER", raising=False)
     monkeypatch.setenv("NEXUS_TOKEN", "tok")
-    assert Credentials.from_environment().user == DEFAULT_USER == "admin"
+    assert Credentials.resolve().user == DEFAULT_USER == "admin"
 
 
 def test_an_explicit_user_still_wins(monkeypatch):
     monkeypatch.setenv("NEXUS_URL", "https://n.example")
     monkeypatch.setenv("NEXUS_USER", "someone-else")
     monkeypatch.setenv("NEXUS_TOKEN", "tok")
-    assert Credentials.from_environment().user == "someone-else"
+    assert Credentials.resolve().user == "someone-else"
 
 
 def test_missing_variables_are_named(monkeypatch):
     for name in ["NEXUS_URL", "NEXUS_USER", "NEXUS_TOKEN"]:
         monkeypatch.delenv(name, raising=False)
     with pytest.raises(NexusError) as caught:
-        Credentials.from_environment()
+        Credentials.resolve()
     message = str(caught.value)
     assert "NEXUS_URL" in message
     assert "NEXUS_TOKEN" in message
     assert "NEXUS_USER" not in message          # it has a default
 
 
+def test_the_url_may_come_from_the_command_line(monkeypatch):
+    monkeypatch.delenv("NEXUS_URL", raising=False)
+    monkeypatch.setenv("NEXUS_TOKEN", "tok")
+    assert Credentials.resolve("https://flag.example").url == "https://flag.example"
+
+
+def test_the_command_line_url_wins_over_the_environment(monkeypatch):
+    monkeypatch.setenv("NEXUS_URL", "https://env.example")
+    monkeypatch.setenv("NEXUS_TOKEN", "tok")
+    assert Credentials.resolve("https://flag.example").url == "https://flag.example"
+
+
+def test_an_empty_flag_falls_back_to_the_environment(monkeypatch):
+    # argparse hands through "" for --nexus-url= ; that should not shadow the
+    # environment, nor count as having supplied a URL.
+    monkeypatch.setenv("NEXUS_URL", "https://env.example")
+    monkeypatch.setenv("NEXUS_TOKEN", "tok")
+    assert Credentials.resolve("").url == "https://env.example"
+
+
+def test_no_url_from_either_source_names_both(monkeypatch):
+    monkeypatch.delenv("NEXUS_URL", raising=False)
+    monkeypatch.setenv("NEXUS_TOKEN", "tok")
+    with pytest.raises(NexusError) as caught:
+        Credentials.resolve()
+    assert "NEXUS_URL" in str(caught.value)
+    assert "--nexus-url" in str(caught.value)
+
+
+def test_a_flag_url_does_not_excuse_a_missing_token(monkeypatch):
+    monkeypatch.delenv("NEXUS_TOKEN", raising=False)
+    with pytest.raises(NexusError, match="NEXUS_TOKEN"):
+        Credentials.resolve("https://flag.example")
+
+
 def test_a_missing_token_is_refused(monkeypatch):
     monkeypatch.setenv("NEXUS_URL", "https://n.example")
     monkeypatch.delenv("NEXUS_TOKEN", raising=False)
     with pytest.raises(NexusError, match="NEXUS_TOKEN"):
-        Credentials.from_environment()
+        Credentials.resolve()
 
 
 @pytest.mark.parametrize("variable", ["NEXUS_URL", "NEXUS_TOKEN"])
@@ -80,7 +115,7 @@ def test_empty_counts_as_missing(monkeypatch, variable):
     monkeypatch.setenv("NEXUS_TOKEN", "tok")
     monkeypatch.setenv(variable, "  ")
     with pytest.raises(NexusError, match=variable):
-        Credentials.from_environment()
+        Credentials.resolve()
 
 
 #-- repository names ----------------------------------------------------------

@@ -286,14 +286,23 @@ the failure worth preventing.
 From the environment, never from a file:
 
 ```sh
-export NEXUS_URL=https://nexus.example/
 export NEXUS_TOKEN=...
-export NEXUS_USER=admin           # optional; admin is the default
+export NEXUS_URL=https://nexus.example/   # or pass --nexus-url
+export NEXUS_USER=admin                   # optional; admin is the default
 ```
 
-`NEXUS_URL` and `NEXUS_TOKEN` are both required and are checked before anything
-else happens — a missing token fails at once rather than after the snapshot has
-been walked twice to check it and build the manifest.
+The URL may also come from `--nexus-url`, which wins over the environment:
+
+```sh
+reposync-publish --nexus-url https://nexus.example/ <repoid> -s 2026-11-20.1
+```
+
+The **token has no command-line equivalent on purpose** — arguments are visible to
+anyone who can run `ps`, and a secret does not belong there.
+
+A URL and a token are both required, and both are checked before anything else
+happens, so a missing token fails at once rather than after the snapshot has been
+walked twice to verify it and build the manifest.
 
 A secrets file under `ROOT` was rejected deliberately: that tree is group-writable by
 design, and the [ownership remediation](#why-it-reports-instead-of-fixing) —
@@ -349,6 +358,7 @@ by name, but deleting from it is not this tool's job.
 | `-s, --snapshot ID` | Snapshot to publish. **Required.** |
 | `--repo-name NAME` | Use this Nexus repository instead of the derived name. |
 | `--blob-store NAME` | Blob store for a repository this creates. Default: `default`. |
+| `--nexus-url URL` | Base URL of the appliance; overrides `NEXUS_URL`. |
 | `-r, --root DIR`, `--snapshot-root DIR` | As `reposync-snapshot`. |
 | `-n, --dry-run` | Report what would be created and uploaded; change nothing. |
 | `-q, --quiet` | Only report problems. |
@@ -579,7 +589,7 @@ above.
 There are two suites, and they do different jobs. Run both.
 
 ```sh
-pytest                      # unit: 195 cases, the logic in isolation
+pytest                      # unit: 200 cases, the logic in isolation
 tests/smoke.sh              # end-to-end: 151 assertions against the real CLI
 ```
 

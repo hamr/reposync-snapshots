@@ -45,8 +45,12 @@ class Credentials:
     secret: str
 
     @classmethod
-    def from_environment(cls) -> "Credentials":
-        """NEXUS_URL and NEXUS_TOKEN, with NEXUS_USER defaulting to admin.
+    def resolve(cls, url: Optional[str] = None) -> "Credentials":
+        """Where to publish and as whom.
+
+        The URL may come from --nexus-url, which wins over NEXUS_URL; everything
+        else is environment only.  The token deliberately has no flag: command
+        arguments are visible to anyone who can run ps.
 
         Environment rather than a file under $ROOT: that tree is group-writable by
         design, and the documented ownership remediation would widen a secret left
@@ -55,14 +59,17 @@ class Credentials:
         An empty value counts as unset, so `NEXUS_TOKEN= reposync-publish …` fails
         here rather than reaching the appliance and coming back 401.
         """
-        url = os.environ.get("NEXUS_URL", "").strip()
+        url = (url or os.environ.get("NEXUS_URL", "")).strip()
         user = os.environ.get("NEXUS_USER", "").strip() or DEFAULT_USER
         secret = os.environ.get("NEXUS_TOKEN", "").strip()
 
-        missing = [name for name, value in [("NEXUS_URL", url), ("NEXUS_TOKEN", secret)]
-                   if not value]
-        if missing:
-            raise NexusError("not set in the environment: " + ", ".join(missing))
+        problems = []
+        if not url:
+            problems.append("NEXUS_URL is not set, and --nexus-url was not given")
+        if not secret:
+            problems.append("NEXUS_TOKEN is not set in the environment")
+        if problems:
+            raise NexusError("; ".join(problems))
         return cls(url=url, user=user, secret=secret)
 
 

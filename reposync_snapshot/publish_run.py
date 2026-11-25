@@ -49,6 +49,7 @@ def run(opts: PublishOptions, prog: str) -> int:
             snap=snap,
             repository=repository,
             blob_store=opts.blob_store,
+            nexus_url=opts.nexus_url,
             dry_run=opts.dry_run,
             lockfile=repodir / ".publish.lock",
             say=say,
