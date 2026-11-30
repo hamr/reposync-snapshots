@@ -109,6 +109,27 @@ run, because the same ambiguity will bite the next person. Commented-out headers
 If `repos.d` holds no `.repo` files at all, the script warns and continues, on the
 assumption the repo is defined in `dnf.conf` itself.
 
+### And must exist
+
+A repo id that dnf does not define is refused in preflight, before anything is
+created:
+
+```
+$ reposync-snapshot sdr-typo
+reposync-snapshot: no such repo id in the dnf configuration: sdr-typo
+  known: sdr-sle-15-sp6-module-basesystem, sdr-sle-15-sp6-module-desktop-applications
+```
+
+Without that a typo earns a repository directory, a lock and a `failed` snapshot
+before dnf is even asked — and the wreckage then shows up in `reposync-lint` as a
+phantom repository that never existed.
+
+Both `repos.d` and `dnf.conf` are consulted, since a repository may legitimately be
+defined in the main config. The check steps aside in two cases where membership
+would prove nothing: when nothing is defined anywhere, and when any section name
+contains a `$variable`, which dnf expands from `varsdir` and this does not. A false
+refusal would be worse than a late failure.
+
 ## Usage
 
 ```
@@ -793,8 +814,8 @@ above.
 There are two suites, and they do different jobs. Run both.
 
 ```sh
-pytest                      # unit: 272 cases, the logic in isolation
-tests/smoke.sh              # end-to-end: 163 assertions against the real CLI
+pytest                      # unit: 279 cases, the logic in isolation
+tests/smoke.sh              # end-to-end: 168 assertions against the real CLI
 ```
 
 ### Unit tests

@@ -151,6 +151,21 @@ class Runner:
         if empty:
             self.warn(empty)
 
+        # Before anything is created.  Without this a typo'd repo id gets a repo
+        # directory, a lock and a failed snapshot before dnf is even asked, and
+        # the wreckage then shows up in reposync-lint as a phantom repository.
+        #
+        # Skipped when nothing is defined anywhere, and when any section name
+        # carries a $variable we cannot expand -- in both cases membership would
+        # prove nothing, and a false refusal is worse than a late failure.
+        known = repos.known_repo_ids(self.reposdir, self.root, self.conf)
+        if known and repos.names_are_resolvable(known) and opts.repoid not in known:
+            raise Die(
+                EX_USAGE,
+                f"no such repo id in the dnf configuration: {opts.repoid}\n"
+                f"  known: {', '.join(sorted(known))}",
+            )
+
         # Snapshots are bulk data and commonly live on their own volume.  Nothing
         # hardlinks between $ROOT and the snapshot tree -- only between sibling
         # snapshots -- so the two are free to be on different filesystems.

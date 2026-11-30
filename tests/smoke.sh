@@ -367,6 +367,15 @@ out=$(run -s nope "$REPO" 2>&1); grepped "bad id rejected" 'YYYY-MM-DD.N' "$out"
 out=$(run --retry --force "$REPO" 2>&1); grepped "retry+force rejected" 'mutually exclusive' "$out"
 out=$(run --conf /nonexistent "$REPO" 2>&1); grepped "missing conf rejected" 'dnf config not found' "$out"
 
+echo "  (a repo id dnf does not define is refused before anything is created)"
+before=$(ls "$ROOT/snapshots" | sort)
+out=$(run sdr-nosuchrepo 2>&1); rc=$?
+check "exit 1" 1 "$rc"
+grepped "names the id" 'no such repo id in the dnf configuration: sdr-nosuchrepo' "$out"
+grepped "lists what is known" "known:.*$REPO" "$out"
+check "no repo directory created" "$before" "$(ls "$ROOT/snapshots" | sort)"
+checkno "no lock left behind" "$ROOT/snapshots/sdr-nosuchrepo"
+
 #--- 12. concurrency ----------------------------------------------------------
 # Real locks, not a mock.  The previous version put a fake `flock` on PATH that
 # returned failure on demand, which tested the error message and nothing else.

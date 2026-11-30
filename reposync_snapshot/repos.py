@@ -54,24 +54,49 @@ def scan_repo_ids(reposdir: Path, root: Path) -> dict[str, list[Occurrence]]:
     """
     found: dict[str, list[Occurrence]] = {}
     for path in repo_files(reposdir):
-        try:
-            text = path.read_text(errors="replace")
-        except OSError:
-            continue
-        for number, raw in enumerate(text.split("\n"), start=1):
-            line = raw[:-1] if raw.endswith("\r") else raw
-            if _COMMENT.match(line):
-                continue
-            match = _HEADER.match(line)
-            if not match:
-                continue
-            repo_id = match.group(1)
-            if repo_id == "main":
-                continue
-            found.setdefault(repo_id, []).append(
-                Occurrence(_relative(path, root), number)
-            )
+        _scan_file(path, root, found)
     return found
+
+
+def _scan_file(path: Path, root: Path, found: dict[str, list[Occurrence]]) -> None:
+    """Add one file's [section] headers to `found`, in first-seen order."""
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return
+    for number, raw in enumerate(text.split("\n"), start=1):
+        line = raw[:-1] if raw.endswith("\r") else raw
+        if _COMMENT.match(line):
+            continue
+        match = _HEADER.match(line)
+        if not match:
+            continue
+        repo_id = match.group(1)
+        if repo_id == "main":
+            continue
+        found.setdefault(repo_id, []).append(Occurrence(_relative(path, root), number))
+
+
+def known_repo_ids(reposdir: Path, root: Path, conf: Path) -> set[str]:
+    """Every repo id dnf could resolve: repos.d, plus dnf.conf itself.
+
+    A repository may legitimately be defined in the main config rather than in
+    repos.d -- which is what the "no *.repo files" warning allows for -- so both
+    have to be consulted before deciding an id does not exist.
+    """
+    found = scan_repo_ids(reposdir, root)
+    _scan_file(Path(conf), root, found)
+    return set(found)
+
+
+def names_are_resolvable(ids: set[str]) -> bool:
+    """Whether every section name is literal enough to compare against.
+
+    A section may be written [repo-$releasever], and dnf substitutes from varsdir
+    before the id exists.  We do not expand variables, so when any name contains
+    one the set cannot be treated as exhaustive and membership proves nothing.
+    """
+    return not any("$" in name for name in ids)
 
 
 def check_unique_repoids(reposdir: Path, root: Path, conf: Path) -> Optional[str]:

@@ -15,6 +15,8 @@ from reposync_snapshot.repos import (
     DuplicateRepoIds,
     check_unique_repoids,
     dnf_cachedir,
+    known_repo_ids,
+    names_are_resolvable,
     scan_repo_ids,
 )
 
@@ -144,6 +146,44 @@ def test_empty_reposdir_warns_rather_than_failing(tree):
     assert message is not None
     assert "no *.repo files" in message
     assert str(tree.conf) in message
+
+
+#-- which repo ids exist ------------------------------------------------------
+
+
+def test_known_ids_come_from_repos_d(tree):
+    tree.repo("a.repo", "[one]\n[two]\n")
+    assert known_repo_ids(tree.reposdir, tree.root, tree.conf) == {"one", "two"}
+
+
+def test_known_ids_include_dnf_conf_itself(tree):
+    # A repository may legitimately live in the main config rather than repos.d.
+    tree.repo("a.repo", "[from-repos-d]\n")
+    tree.conf.write_text("[main]\ncachedir=/x\n\n[from-conf]\nbaseurl=y\n")
+    assert known_repo_ids(tree.reposdir, tree.root, tree.conf) == {
+        "from-repos-d", "from-conf",
+    }
+
+
+def test_known_ids_exclude_main(tree):
+    tree.conf.write_text("[main]\ncachedir=/x\n")
+    assert known_repo_ids(tree.reposdir, tree.root, tree.conf) == set()
+
+
+def test_known_ids_ignore_commented_sections(tree):
+    tree.repo("a.repo", "#[ghost]\n[real]\n")
+    assert known_repo_ids(tree.reposdir, tree.root, tree.conf) == {"real"}
+
+
+def test_names_are_resolvable_when_literal():
+    assert names_are_resolvable({"sdr-basesystem", "other_1"})
+
+
+@pytest.mark.parametrize("name", ["sdr-$releasever", "repo-$basearch-x"])
+def test_names_are_not_resolvable_with_a_variable(name):
+    # dnf substitutes from varsdir before the id exists; we do not expand, so
+    # membership in the set would prove nothing.
+    assert not names_are_resolvable({"fine", name})
 
 
 #-- dnf.conf ------------------------------------------------------------------
