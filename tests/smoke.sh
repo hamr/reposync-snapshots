@@ -25,6 +25,9 @@
 #   MOCK_CLOBBER      mock rewrites an existing path in place with '>', the same
 #                     thing open_target_file()'s O_TRUNC does to a hardlink, which
 #                     must be detected
+#   MOCK_DIR_MODE     mock creates directories with an explicit mode, as a dnf that
+#                     hardcodes 0755 would; umask cannot add the group-write bit
+#                     back, so the run must normalise it itself
 #
 # Locking is tested for real, via tests/holdlock.py -- there is no flock mock, and
 # no getent mock either, since the group database is read through grp directly.
@@ -142,6 +145,10 @@ if (( rc != 0 )); then
   exit "$rc"
 fi
 mkdir -p "$dl/Packages"
+# $MOCK_DIR_MODE reproduces a dnf that creates directories with an explicit mode
+# rather than letting the umask shape them.  umask can only clear bits, so 0755
+# stays 0755 however permissive the umask is -- the case the real host hit.
+[[ -n ${MOCK_DIR_MODE:-} ]] && chmod "$MOCK_DIR_MODE" "$dl/Packages" "$dl"
 for p in $want; do
   # $MOCK_CLOBBER reproduces what librepo does to a file that fails checksum: it does
   # NOT unlink, it opens the existing path with O_TRUNC.  Shell '>' is the same thing,
@@ -592,6 +599,35 @@ out=$(run --dry-run "$REPO" 2>&1)
 grepped "dry run reports verification" 'verify: *compare .* against upstream' "$out"
 out=$(run --dry-run --no-seed-verify "$REPO" 2>&1)
 grepped "dry run reports opt-out" 'verify: *skipped' "$out"
+
+#--- 17. modes a run creates for itself ----------------------------------------
+# Modes are inherited, not enforced: cp -al preserves the seed's exactly, so a
+# chain is as correct as its head -- and the head is made by dnf, whose mode
+# choices are not ours.  The run normalises what it built.
+echo; echo "17. normalising modes the sync did not choose"
+NEW=sdr-sle-15-sp6-module-desktop-applications
+rm -rf "$ROOT/snapshots/$NEW"
+out=$(MOCK_DIR_MODE=0755 run "$NEW" 2>&1); rc=$?
+check "exit 0" 0 "$rc"
+head=$(readlink "$ROOT/snapshots/$NEW/latest")
+grepped "says it normalised them" 'normalised modes on [0-9]+ entries' "$out"
+check "snapshot dir is setgid and group-writable" "2775" \
+  "$(stat -c %a "$ROOT/snapshots/$NEW/$head")"
+check "a directory dnf made is too" "2775" \
+  "$(stat -c %a "$ROOT/snapshots/$NEW/$head/Packages")"
+check "a file dnf downloaded is group-writable" "664" \
+  "$(stat -c %a "$ROOT/snapshots/$NEW/$head/Packages/foo-1.0-1.x86_64.rpm")"
+
+echo "  (so the next run can seed from it, which is the whole point)"
+out=$(MOCK_REV=1700009999 run -q "$NEW" 2>&1); rc=$?
+check "exit 0" 0 "$rc"
+check "no ownership refusal" "" "$(grep -c 'not group-writable' <<<"$out" | tr -d ' ' | sed 's/^0$//')"
+
+echo "  (and a seeded file keeps its inode, so nothing reached the seed)"
+second=$(readlink "$ROOT/snapshots/$NEW/latest")
+check "still hardlinked to the head" \
+  "$(stat -c %i "$ROOT/snapshots/$NEW/$head/Packages/bar-2.0-1.noarch.rpm")" \
+  "$(stat -c %i "$ROOT/snapshots/$NEW/$second/Packages/bar-2.0-1.noarch.rpm")"
 
 echo
 printf '%s\n' "----------------------------------------"

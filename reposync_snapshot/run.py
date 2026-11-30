@@ -31,6 +31,7 @@ from .ownership import (
     ensure_owned,
     group_gid,
     in_group,
+    normalise_modes,
     ownership_help,
 )
 from .report import report_complete, report_failure
@@ -467,6 +468,15 @@ class Runner:
     def finalize(self) -> None:
         assert self.snap
         self.set_stage("finalize")
+
+        # Before the status says complete, so a complete snapshot always satisfies
+        # the contract the next run will hold it to.  A second walk of a tree this
+        # stage walks anyway, but keeping it separate is clearer than threading two
+        # different traversals together.
+        fixed = normalise_modes(self.snap.path)
+        if fixed:
+            self.say(f"normalised modes on {fixed} entries")
+
         count = write_rpm_list(self.snap.path)
         self.snap.env_put("rpms", count)
         self.snap.env_put("bytes", external.disk_usage(self.snap.path))

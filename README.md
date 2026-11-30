@@ -565,6 +565,40 @@ and `createrepo_c`'s `repodata/` inherit the group from their parent, so nothing
 chase them afterwards. The lock file and everything in `.meta/` pick up the mode from
 the umask, which is set before the first `mkdir`.
 
+### Modes are inherited, so a run fixes its own
+
+`umask` can only clear bits, never set them: a directory created `0755` stays
+`0755` however permissive the umask, and setgid propagates the *group* but not the
+write bit. So the scheme above cannot rely on what dnf chooses.
+
+It mostly does not have to, because `cp -al` is `--archive --link` and preserves
+the seed's modes exactly:
+
+```
+seed dir 0755  ->  cp -al  ->  0755
+seed dir 2775  ->  cp -al  ->  2775
+```
+
+Each snapshot is a mode-for-mode copy of its seed, so a chain is exactly as correct
+as its head — and repairing the head repairs everything after it. The head, though,
+is made by dnf, in the one case where there is no seed to copy from: a brand-new
+repository, `--no-seed`, or a sync after everything was pruned.
+
+So at finalize, before the status says `complete`, the run normalises what it
+built: `g+ws` on every directory, `g+w` on every file with `nlink == 1`. It reports
+when it had to:
+
+```
+reposync-snapshot: normalised modes on 3 entries
+```
+
+Directories are never shared between snapshots — `cp -al` makes real ones — so
+changing them cannot reach the seed. The `nlink == 1` test confines the file half
+to what this run downloaded, leaving seeded inodes untouched, which is the rule
+everything else here respects. The effect is that a chain head behaves like a chain
+middle, and the mode is ours rather than inherited from whatever created the first
+snapshot.
+
 ### Why it reports instead of fixing
 
 **The script never modifies a file that already exists.** Seeded packages are hardlinks
@@ -759,8 +793,8 @@ above.
 There are two suites, and they do different jobs. Run both.
 
 ```sh
-pytest                      # unit: 264 cases, the logic in isolation
-tests/smoke.sh              # end-to-end: 155 assertions against the real CLI
+pytest                      # unit: 272 cases, the logic in isolation
+tests/smoke.sh              # end-to-end: 163 assertions against the real CLI
 ```
 
 ### Unit tests

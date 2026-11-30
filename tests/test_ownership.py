@@ -145,6 +145,83 @@ def test_check_ownership_rejects_a_wrong_group(tree):
     assert f"not in group '{PRIMARY_GROUP}'" in caught.value.lines[0]
 
 
+#-- normalising what a run just built ------------------------------------------
+
+
+@pytest.fixture
+def built(tmp_path):
+    """A snapshot as dnf might leave it: directories 0755, files 0644."""
+    snap = tmp_path / "2026-11-20.0"
+    (snap / "Packages").mkdir(parents=True)
+    (snap / "Packages" / "new.rpm").write_text("downloaded")
+    os.chmod(snap / "Packages" / "new.rpm", 0o644)
+    os.chmod(snap / "Packages", 0o755)
+    os.chmod(snap, 0o755)
+    return snap
+
+
+def test_directories_get_group_write_and_setgid(built):
+    ownership.normalise_modes(built)
+    for path in [built, built / "Packages"]:
+        mode = os.stat(path).st_mode
+        assert mode & stat.S_IWGRP, path
+        assert mode & stat.S_ISGID, path
+
+
+def test_downloaded_files_get_group_write(built):
+    ownership.normalise_modes(built)
+    assert os.stat(built / "Packages" / "new.rpm").st_mode & stat.S_IWGRP
+
+
+def test_a_seeded_file_is_left_alone(built, tmp_path):
+    # The guard that matters.  A seeded file shares its inode with the previous
+    # snapshot, so changing its mode would change that snapshot too.
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    original = seed / "seeded.rpm"
+    original.write_text("from the seed")
+    os.chmod(original, 0o644)
+    os.link(original, built / "Packages" / "seeded.rpm")
+
+    ownership.normalise_modes(built)
+
+    assert stat.S_IMODE(os.stat(original).st_mode) == 0o644
+    assert stat.S_IMODE(os.stat(built / "Packages" / "seeded.rpm").st_mode) == 0o644
+
+
+def test_symlinks_are_not_touched(built):
+    os.symlink("Packages/new.rpm", built / "link")
+    before = os.lstat(built / "link").st_mode
+    ownership.normalise_modes(built)
+    assert os.lstat(built / "link").st_mode == before
+
+
+def test_it_reports_how_many_it_changed(built):
+    # root, Packages, and the one downloaded file
+    assert ownership.normalise_modes(built) == 3
+
+
+def test_it_is_idempotent(built):
+    ownership.normalise_modes(built)
+    assert ownership.normalise_modes(built) == 0
+
+
+def test_an_already_correct_snapshot_is_untouched(tmp_path):
+    snap = tmp_path / "2026-11-20.0"
+    (snap / "Packages").mkdir(parents=True)
+    (snap / "Packages" / "a.rpm").write_text("x")
+    os.chmod(snap / "Packages" / "a.rpm", 0o664)
+    os.chmod(snap / "Packages", 0o2775)
+    os.chmod(snap, 0o2775)
+    assert ownership.normalise_modes(snap) == 0
+
+
+def test_a_normalised_snapshot_passes_the_ownership_check(built):
+    # The point of the exercise: the next run must accept it as a seed.
+    ownership.normalise_modes(built)
+    ownership.check_ownership(built, "seed")        # must not raise
+
+
 #-- the hardlink probe --------------------------------------------------------
 
 

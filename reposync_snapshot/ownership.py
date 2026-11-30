@@ -71,6 +71,46 @@ def ensure_owned(path: Path) -> None:
         raise OwnershipError([f"cannot set group-write and setgid on {path}"])
 
 
+def normalise_modes(root: Path) -> int:
+    """Make the snapshot just built satisfy the ownership contract itself.
+
+    Returns how many entries had to change.
+
+    Modes are inherited rather than enforced: `cp -al` is `--archive --link`, so it
+    preserves the seed's modes exactly, regardless of umask.  A chain is therefore
+    as correct as its head -- and the head is created by dnf, when there is no seed
+    to copy from, with mode choices we neither control nor can verify.  umask
+    cannot help, since it only clears bits; a directory created 0755 stays 0755.
+
+    Directories get g+ws.  They are never shared between snapshots -- cp -al makes
+    real ones -- so changing them cannot reach the seed.
+
+    Files get g+w only when `nlink == 1`, which is exactly the set this run
+    downloaded.  A seeded file shares its inode with the previous snapshot, so
+    changing its mode would change that snapshot too, which is the one thing the
+    design forbids throughout.
+
+    The group needs no attention: $SNAP is created setgid, so everything dnf and
+    createrepo_c write beneath it inherits the right one.
+    """
+    changed = 0
+    for path, st in walk_xdev(root):
+        mode = statmod.S_IMODE(st.st_mode)
+        if statmod.S_ISDIR(st.st_mode):
+            wanted = mode | statmod.S_IWGRP | statmod.S_ISGID
+        elif statmod.S_ISREG(st.st_mode) and st.st_nlink == 1:
+            wanted = mode | statmod.S_IWGRP
+        else:
+            continue                    # symlinks, and anything seeded
+        if wanted != mode:
+            try:
+                os.chmod(path, wanted)
+            except OSError:
+                continue
+            changed += 1
+    return changed
+
+
 def walk_xdev(root: Path, maxdepth: Optional[int] = None) -> Iterator[tuple[Path, os.stat_result]]:
     """Yield (path, lstat) for root and everything under it on root's own filesystem.
 
