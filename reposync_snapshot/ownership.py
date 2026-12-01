@@ -16,7 +16,7 @@ import stat as statmod
 from pathlib import Path
 from typing import Iterator, Optional
 
-from . import GROUP
+from .settings import settings
 
 
 class OwnershipError(Exception):
@@ -38,8 +38,8 @@ class OwnershipError(Exception):
 
 
 def group_gid() -> int:
-    """GID for GROUP.  Raises KeyError if the host has no such group."""
-    return grp.getgrnam(GROUP).gr_gid
+    """GID for settings.group.  Raises KeyError if the host has no such group."""
+    return grp.getgrnam(settings.group).gr_gid
 
 
 def in_group(gid: int) -> bool:
@@ -48,7 +48,7 @@ def in_group(gid: int) -> bool:
 
 
 def ensure_owned(path: Path) -> None:
-    """Create path group-owned by GROUP and setgid, so its contents inherit the group.
+    """Create path group-owned by settings.group and setgid, so its contents inherit the group.
 
     A directory that already exists is left completely alone; reporting that is
     check_ownership's job, not ours.
@@ -63,7 +63,7 @@ def ensure_owned(path: Path) -> None:
     try:
         os.chown(path, -1, group_gid())
     except (OSError, KeyError):
-        raise OwnershipError([f"cannot set group {GROUP} on {path}"])
+        raise OwnershipError([f"cannot set group {settings.group} on {path}"])
     try:
         # g+ws, preserving whatever the umask already granted.
         os.chmod(path, os.stat(path).st_mode | statmod.S_IWGRP | statmod.S_ISGID)
@@ -150,7 +150,7 @@ def walk_xdev(root: Path, maxdepth: Optional[int] = None) -> Iterator[tuple[Path
 
 
 def check_ownership(directory: Path, what: str, maxdepth: Optional[int] = None) -> None:
-    """Raise unless directory is owned by GROUP and group-writable throughout.
+    """Raise unless directory is owned by settings.group and group-writable throughout.
 
     maxdepth=0 checks only the directory node itself.  The recursive form is used
     only on a seed, whose every file is about to become a hardlink in the new
@@ -165,7 +165,7 @@ def check_ownership(directory: Path, what: str, maxdepth: Optional[int] = None) 
     for path, st in walk_xdev(directory, maxdepth):
         if st.st_gid != gid:
             raise OwnershipError(
-                [f"{what} is not in group '{GROUP}': {path}"], Path(directory), path
+                [f"{what} is not in group '{settings.group}': {path}"], Path(directory), path
             )
 
     for path, st in walk_xdev(directory, maxdepth):
@@ -220,11 +220,11 @@ def _link_hint(exc: OSError) -> str:
 
 
 def ownership_help(target: Path) -> str:
-    """How to bring an existing tree into GROUP."""
+    """How to bring an existing tree into settings.group."""
     return f"""
-To bring the tree into group '{GROUP}' (as root, or as its current owner):
+To bring the tree into group '{settings.group}' (as root, or as its current owner):
 
-    find {target} -xdev -exec chgrp {GROUP} {{}} +
+    find {target} -xdev -exec chgrp {settings.group} {{}} +
     find {target} -xdev -exec chmod g+w {{}} +
     find {target} -xdev -type d -exec chmod g+s {{}} +
 

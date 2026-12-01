@@ -17,11 +17,11 @@ from . import (
     EX_REPOSYNC,
     EX_STATE,
     EX_USAGE,
-    GROUP,
-    UMASK,
-    umask_value,
 )
 from . import external, repos, verify
+from .settings import ConfigError
+from .settings import load as settings_load
+from .settings import settings
 from .lint import cheap_findings
 from .cli import Options
 from .ownership import (
@@ -109,23 +109,37 @@ class Runner:
     def preflight(self) -> None:
         opts = self.opts
 
-        # Before anything is created, so the lock file, every .meta file, and
-        # everything dnf and createrepo_c write inherit it without further effort.
-        os.umask(umask_value())
+        # Everything site-specific resolves here, once: ROOT from -c, the config
+        # file inside it, then the snapshot root.  This used to be copy-pasted
+        # into all three entry points.
+        try:
+            site = settings_load(
+                opts.config, opts.snapshot_root,
+                script_dir=Path(os.path.dirname(sys.argv[0]) or "."),
+            )
+        except ConfigError as exc:
+            raise Die(EX_USAGE, str(exc))
+        self.root, self.conf, self.snaproot = site.root, site.conf, site.snaproot
+        # -a is repeatable, so an empty list means "unset" and the
+        # configured default applies.
+        self.arches = opts.arches or site.arches
 
-        if opts.root:
-            if not os.path.isdir(opts.root):
-                raise Die(EX_USAGE, "--root does not exist")
-            self.root = Path(abspath(opts.root))
-        else:
-            self.root = Path(abspath(os.path.dirname(sys.argv[0]) or "."))
+        # After the config is read, since the umask is one of its settings, but
+        # before anything is created, so the lock file, every .meta file and
+        # everything dnf and createrepo_c write inherit it.
+        os.umask(site.umask_value())
 
-        self.conf = Path(opts.conf) if opts.conf else self.root / "dnf" / "dnf.conf"
         if not self.conf.is_file():
             raise Die(EX_USAGE, f"dnf config not found: {self.conf}")
-        self.reposdir = self.root / "dnf" / "repos.d"
-        if not self.reposdir.is_dir():
-            raise Die(EX_USAGE, f"repo directory not found: {self.reposdir}")
+
+        # Ask dnf where it reads .repo files rather than assuming ROOT/dnf/repos.d.
+        # dnf applies its own default when the key is absent, and the value is a
+        # list, so guessing could leave us scanning somewhere it never looks.
+        self.reposdirs, guessed = repos.dnf_reposdirs(
+            self.conf, self.root / "dnf" / "repos.d"
+        )
+        if guessed:
+            self.warn(f"dnf did not report reposdir; assuming {self.reposdirs[0]}")
 
         for command in REQUIRED_COMMANDS:
             if not external.have(command):
@@ -136,14 +150,14 @@ class Runner:
         try:
             gid = group_gid()
         except KeyError:
-            raise Die(EX_USAGE, f"group does not exist here: {GROUP}")
+            raise Die(EX_USAGE, f"group does not exist here: {settings.group}")
         if os.geteuid() != 0 and not in_group(gid):
             import pwd
             user = pwd.getpwuid(os.getuid()).pw_name
-            raise Die(EX_USAGE, f"{user} is not a member of group {GROUP}")
+            raise Die(EX_USAGE, f"{user} is not a member of group {settings.group}")
 
         try:
-            empty = repos.check_unique_repoids(self.reposdir, self.root, self.conf)
+            empty = repos.check_unique_repoids(self.reposdirs, self.root, self.conf)
         except repos.DuplicateRepoIds as exc:
             sys.stderr.write(f"{self.prog}: repo id defined more than once:\n")
             sys.stderr.write(exc.render())
@@ -158,7 +172,7 @@ class Runner:
         # Skipped when nothing is defined anywhere, and when any section name
         # carries a $variable we cannot expand -- in both cases membership would
         # prove nothing, and a false refusal is worse than a late failure.
-        known = repos.known_repo_ids(self.reposdir, self.root, self.conf)
+        known = repos.known_repo_ids(self.reposdirs, self.root, self.conf)
         if known and repos.names_are_resolvable(known) and opts.repoid not in known:
             raise Die(
                 EX_USAGE,
@@ -169,8 +183,6 @@ class Runner:
         # Snapshots are bulk data and commonly live on their own volume.  Nothing
         # hardlinks between $ROOT and the snapshot tree -- only between sibling
         # snapshots -- so the two are free to be on different filesystems.
-        snaproot = opts.snapshot_root or str(self.root / "snapshots")
-        self.snaproot = Path(abspath(snaproot))
         self.repodir = self.snaproot / opts.repoid
         self.cachedir = self.root / "dnf" / "createrepo-cache"
         self.lockfile = self.repodir / ".lock"
@@ -317,14 +329,18 @@ class Runner:
 
         out = [
             f"root:     {self.root}\n",
+            # Named explicitly, including when there isn't one: a value that
+            # looks wrong is usually a file that was not where it was thought
+            # to be, and "none" answers that in one line.
+            f"config:   {settings.config_file or 'none (built-in defaults)'}\n",
             f"snaproot: {self.snaproot}\n",
             f"conf:     {self.conf}\n",
             f"repo:     {opts.repoid}\n",
             f"snapshot: {self.snap.path}  (currently: {state})\n",
             f"seed:     {self.seed_id or 'none (full download)'}\n",
             f"verify:   {verify_note}\n",
-            f"group:    {GROUP}\n",
-            f"umask:    {UMASK}\n",
+            f"group:    {settings.group}\n",
+            f"umask:    {settings.umask}\n",
             f"keep:     {opts.keep if opts.keep else 'all'}\n",
             f"reposync:    {quoted(dnf_cmd)}\n",
         ]
@@ -361,9 +377,9 @@ class Runner:
         self.snap.env_put("argv", f"{self.prog} {' '.join(sys.argv[1:])}")
         self.snap.env_put("started", now_iso())
         self.snap.env_put("seed", self.seed_id or "")
-        self.snap.env_put("arches", " ".join(opts.arches))
-        self.snap.env_put("group", GROUP)
-        self.snap.env_put("umask", UMASK)
+        self.snap.env_put("arches", " ".join(self.arches))
+        self.snap.env_put("group", settings.group)
+        self.snap.env_put("umask", settings.umask)
 
     #-- the work --------------------------------------------------------------
 
@@ -569,7 +585,7 @@ class Runner:
 
         assert self.snap
         dnf_cmd = external.reposync_cmd(
-            self.conf, self.opts.repoid, self.snap.path, self.opts.arches
+            self.conf, self.opts.repoid, self.snap.path, self.arches
         )
         createrepo = external.createrepo_cmd(self.cachedir, self.snap.path)
 

@@ -36,9 +36,10 @@ Options:
       --replace       re-upload every file, deleting any that is already there.
                       For a repository left doubtful by an interrupted publish;
                       an ordinary re-run only uploads what is missing.
-  -r, --root DIR      project root (default: directory containing this script)
+  -c, --config PATH   this deployment's reposync.conf, or the directory holding
+                      it (default: beside this script)
       --snapshot-root DIR
-                      where snapshot trees live (default: ROOT/snapshots)
+                      where snapshot trees live, overriding the config
   -n, --dry-run       report what would be created and uploaded; change nothing
   -q, --quiet         only report problems
   -h, --help          this message
@@ -91,7 +92,7 @@ class PublishOptions:
     nexus_url: Optional[str] = None
     replace: bool = False
     promote: bool = False
-    root: Optional[str] = None
+    config: Optional[str] = None
     snapshot_root: Optional[str] = None
     dry_run: bool = False
     quiet: bool = False
@@ -111,7 +112,7 @@ def _build_parser(prog: str) -> _Parser:
     p.add_argument("--nexus-url", dest="nexus_url", metavar="URL")
     p.add_argument("--replace", action="store_true")
     p.add_argument("--promote", action="store_true")
-    p.add_argument("-r", "--root", metavar="DIR")
+    p.add_argument("-c", "--config", dest="config", metavar="PATH")
     p.add_argument("--snapshot-root", dest="snapshot_root", metavar="DIR")
     p.add_argument("-n", "--dry-run", dest="dry_run", action="store_true")
     p.add_argument("-q", "--quiet", action="store_true")
@@ -158,7 +159,7 @@ def parse_args(argv: list[str], prog: str) -> PublishOptions:
         nexus_url=ns.nexus_url,
         replace=ns.replace,
         promote=ns.promote,
-        root=ns.root,
+        config=ns.config,
         snapshot_root=ns.snapshot_root,
         dry_run=ns.dry_run,
         quiet=ns.quiet,

@@ -12,7 +12,9 @@ from . import EX_FS, EX_NEXUS, EX_USAGE
 from .nexus import NexusError
 from .publish import PublishError, group_name_for, publish, repo_name_for
 from .publish_cli import PublishOptions
-from .snapshot import Snapshot, abspath, is_snap_id
+from .settings import ConfigError
+from .settings import load as settings_load
+from .snapshot import Snapshot, is_snap_id
 
 
 def run(opts: PublishOptions, prog: str) -> int:
@@ -27,17 +29,16 @@ def run(opts: PublishOptions, prog: str) -> int:
         if not is_snap_id(opts.snapshot_id):
             raise PublishError(EX_USAGE, "--snapshot must look like YYYY-MM-DD.N")
 
-        # Resolved exactly as run.py does, so both entry points agree on where
-        # snapshots live even when --root or --snapshot-root is in play.
-        if opts.root:
-            if not Path(opts.root).is_dir():
-                raise PublishError(EX_USAGE, "--root does not exist")
-            root = Path(abspath(opts.root))
-        else:
-            root = Path(abspath(os.path.dirname(sys.argv[0]) or "."))
-
-        snaproot = Path(abspath(opts.snapshot_root or str(root / "snapshots")))
-        repodir = snaproot / opts.repoid
+        # One call, shared with the other entry points, so all three agree on
+        # where snapshots live and what the site's settings are.
+        try:
+            site = settings_load(
+                opts.config, opts.snapshot_root,
+                script_dir=Path(os.path.dirname(sys.argv[0]) or "."),
+            )
+        except ConfigError as exc:
+            raise PublishError(EX_USAGE, str(exc))
+        repodir = site.snaproot / opts.repoid
         snap = Snapshot(repodir, opts.snapshot_id, opts.repoid)
 
         # Whether a missing snapshot directory is fatal depends on --promote,

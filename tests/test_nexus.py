@@ -9,9 +9,7 @@ to be right for them to pass.
 
 import pytest
 
-from reposync_snapshot import NEXUS_BLOB_STORE
 from reposync_snapshot.nexus import (
-    DEFAULT_NEXUS_USER,
     Credentials,
     Nexus,
     NexusError,
@@ -20,6 +18,8 @@ from reposync_snapshot.nexus import (
 
 # Plain import, not relative: tests/ is deliberately not a package, and pytest puts
 # the test directory on sys.path for exactly this.
+from reposync_snapshot.settings import settings
+
 from fake_nexus import PAGE_SIZE, FakeNexus
 
 
@@ -46,7 +46,7 @@ def test_user_defaults_to_admin(monkeypatch):
     monkeypatch.setenv("NEXUS_URL", "https://n.example")
     monkeypatch.delenv("NEXUS_USER", raising=False)
     monkeypatch.setenv("NEXUS_TOKEN", "tok")
-    assert Credentials.resolve().user == DEFAULT_NEXUS_USER == "admin"
+    assert Credentials.resolve().user == settings.nexus_user == "admin"
 
 
 def test_an_explicit_user_still_wins(monkeypatch):
@@ -166,11 +166,11 @@ def test_create_raw_hosted(nexus):
 
 
 def test_the_configured_blob_store_is_the_one_sent(nexus):
-    # Fixed in __init__.py rather than passed per run, so this is the only place
-    # a typo in it would show up.
+    # Comes from settings rather than being passed per run, so this is the only
+    # place a typo in the default would show up.
     fake, client = nexus
     client.create_raw_hosted("made")
-    assert fake.state.blob_store_of("made") == NEXUS_BLOB_STORE == "nersc-sdr"
+    assert fake.state.blob_store_of("made") == settings.nexus_blob_store == "nersc-sdr"
 
 
 def test_creating_twice_raises(nexus):

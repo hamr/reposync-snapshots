@@ -11,14 +11,36 @@ from pathlib import Path
 
 import pytest
 
+from reposync_snapshot import repos
 from reposync_snapshot.repos import (
     DuplicateRepoIds,
     check_unique_repoids,
     dnf_cachedir,
+    dnf_dump,
+    dnf_reposdirs,
     known_repo_ids,
     names_are_resolvable,
     scan_repo_ids,
 )
+
+
+@pytest.fixture
+def no_dnf(monkeypatch):
+    """Force the fallback path.
+
+    Without this the parse tests below only exercise the parser on a machine
+    that happens to have no dnf; on the deployment host they would shell out to
+    the real one and assert against whatever it said.
+    """
+    monkeypatch.setattr(repos, "dnf_dump", lambda conf: {})
+
+
+@pytest.fixture
+def dnf_says(monkeypatch):
+    """Make dnf config-manager --dump report whatever a test needs."""
+    def _set(**values):
+        monkeypatch.setattr(repos, "dnf_dump", lambda conf: dict(values))
+    return _set
 
 
 @pytest.fixture
@@ -37,9 +59,9 @@ def tree(tmp_path):
         def repo(self, name, text):
             (reposdir / name).write_text(text)
         def scan(self):
-            return scan_repo_ids(reposdir, tmp_path)
+            return scan_repo_ids([reposdir], tmp_path)
         def check(self):
-            return check_unique_repoids(reposdir, tmp_path, conf)
+            return check_unique_repoids([reposdir], tmp_path, conf)
 
     return Tree()
 
@@ -85,7 +107,7 @@ def test_path_outside_root_is_left_absolute(tmp_path):
     other = tmp_path / "elsewhere"
     other.mkdir()
     (other / "x.repo").write_text("[outside]\n")
-    found = scan_repo_ids(other, Path("/nowhere"))
+    found = scan_repo_ids([other], Path("/nowhere"))
     assert found["outside"][0].path.startswith("/")
 
 
@@ -153,26 +175,26 @@ def test_empty_reposdir_warns_rather_than_failing(tree):
 
 def test_known_ids_come_from_repos_d(tree):
     tree.repo("a.repo", "[one]\n[two]\n")
-    assert known_repo_ids(tree.reposdir, tree.root, tree.conf) == {"one", "two"}
+    assert known_repo_ids([tree.reposdir], tree.root, tree.conf) == {"one", "two"}
 
 
 def test_known_ids_include_dnf_conf_itself(tree):
     # A repository may legitimately live in the main config rather than repos.d.
     tree.repo("a.repo", "[from-repos-d]\n")
     tree.conf.write_text("[main]\ncachedir=/x\n\n[from-conf]\nbaseurl=y\n")
-    assert known_repo_ids(tree.reposdir, tree.root, tree.conf) == {
+    assert known_repo_ids([tree.reposdir], tree.root, tree.conf) == {
         "from-repos-d", "from-conf",
     }
 
 
 def test_known_ids_exclude_main(tree):
     tree.conf.write_text("[main]\ncachedir=/x\n")
-    assert known_repo_ids(tree.reposdir, tree.root, tree.conf) == set()
+    assert known_repo_ids([tree.reposdir], tree.root, tree.conf) == set()
 
 
 def test_known_ids_ignore_commented_sections(tree):
     tree.repo("a.repo", "#[ghost]\n[real]\n")
-    assert known_repo_ids(tree.reposdir, tree.root, tree.conf) == {"real"}
+    assert known_repo_ids([tree.reposdir], tree.root, tree.conf) == {"real"}
 
 
 def test_names_are_resolvable_when_literal():
@@ -196,10 +218,92 @@ def test_names_are_not_resolvable_with_a_variable(name):
     ("cachedir_extra=/no\n", None),                          # not a prefix match
     ("[main]\n", None),
 ])
-def test_dnf_cachedir(tree, text, expected):
+def test_dnf_cachedir_parse_fallback(tree, no_dnf, text, expected):
     tree.conf.write_text(text)
     assert dnf_cachedir(tree.conf) == expected
 
 
-def test_dnf_cachedir_missing_file_is_none(tmp_path):
+def test_dnf_cachedir_missing_file_is_none(no_dnf, tmp_path):
     assert dnf_cachedir(tmp_path / "nope.conf") is None
+
+
+def test_dnf_cachedir_prefers_what_dnf_reports(tree, dnf_says):
+    # dnf applies a default for a key the file omits, so its answer is the only
+    # one that matches what the run will actually use.
+    tree.conf.write_text("[main]\ncachedir=/from/file\n")
+    dnf_says(cachedir="/from/dnf")
+    assert dnf_cachedir(tree.conf) == "/from/dnf"
+
+
+#-- reposdir discovery --------------------------------------------------------
+
+
+def test_reposdir_comes_from_dnf(tree, dnf_says):
+    dnf_says(reposdir="/etc/yum.repos.d")
+    assert dnf_reposdirs(tree.conf, Path("/guess")) == ([Path("/etc/yum.repos.d")], False)
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("/a, /b", ["/a", "/b"]),               # dnf separates a list with commas
+    ("/a,/b", ["/a", "/b"]),
+    ("/a /b", ["/a", "/b"]),                # and dnf.conf allows whitespace
+    ("  /a  ", ["/a"]),
+])
+def test_reposdir_is_a_list(tree, dnf_says, raw, expected):
+    dnf_says(reposdir=raw)
+    dirs, guessed = dnf_reposdirs(tree.conf, Path("/guess"))
+    assert dirs == [Path(p) for p in expected]
+    assert not guessed
+
+
+def test_reposdir_falls_back_to_parsing_the_file(tree, no_dnf):
+    tree.conf.write_text("[main]\nreposdir=/from/file\n")
+    assert dnf_reposdirs(tree.conf, Path("/guess")) == ([Path("/from/file")], False)
+
+
+def test_reposdir_falls_back_to_the_guess_and_says_so(tree, no_dnf):
+    tree.conf.write_text("[main]\n")
+    assert dnf_reposdirs(tree.conf, Path("/guess")) == ([Path("/guess")], True)
+
+
+def test_an_empty_reposdir_from_dnf_is_not_taken_as_an_answer(tree, dnf_says):
+    dnf_says(reposdir="")
+    _, guessed = dnf_reposdirs(tree.conf, Path("/guess"))
+    assert guessed
+
+
+#-- the dump itself -----------------------------------------------------------
+
+
+def test_dump_returns_empty_when_dnf_is_absent(monkeypatch, tmp_path):
+    # The dev box has no dnf; the deployment host does.  Either way a missing
+    # binary must be a fallback, not a traceback.
+    def boom(*a, **k):
+        raise FileNotFoundError(2, "No such file or directory", "dnf")
+    monkeypatch.setattr(repos.subprocess, "run", boom)
+    assert dnf_dump(tmp_path / "dnf.conf") == {}
+
+
+def test_dump_returns_empty_when_the_call_fails(monkeypatch, tmp_path):
+    class Proc:
+        returncode = 1
+        stdout = b"reposdir = /nope\n"
+    monkeypatch.setattr(repos.subprocess, "run", lambda *a, **k: Proc())
+    assert dnf_dump(tmp_path / "dnf.conf") == {}
+
+
+def test_dump_parses_key_equals_value(monkeypatch, tmp_path):
+    class Proc:
+        returncode = 0
+        stdout = (
+            b"[main]\n"
+            b"cachedir = /var/cache/dnf\n"
+            b"reposdir = /etc/yum.repos.d\n"
+            b"    indented = ignored\n"        # continuation of a list value
+            b"noequals\n"
+        )
+    monkeypatch.setattr(repos.subprocess, "run", lambda *a, **k: Proc())
+    assert dnf_dump(tmp_path / "dnf.conf") == {
+        "cachedir": "/var/cache/dnf",
+        "reposdir": "/etc/yum.repos.d",
+    }

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env python3.12
 #
 # reposync-publish -- push one complete snapshot to a Nexus raw repository.
 #
@@ -9,7 +9,7 @@
 # already exists, must not touch its status when an upload fails, must not hold the
 # sync lock, and needs credentials the cron sync has no business holding.
 #
-# Requires python3 3.9+ and nothing else.  Credentials come from NEXUS_URL,
+# Requires python3 3.12 and nothing else.  Credentials come from NEXUS_URL,
 # NEXUS_USER and NEXUS_TOKEN (or NEXUS_PASSWORD).
 
 import sys

@@ -15,7 +15,9 @@ from typing import NoReturn, Optional
 
 from . import EX_OK, EX_PROBLEMS, EX_USAGE
 from .lint import deep_findings, render
-from .snapshot import abspath, is_snap_id
+from .settings import ConfigError
+from .settings import load as settings_load
+from .snapshot import is_snap_id
 
 
 def usage_text(prog: str) -> str:
@@ -26,9 +28,10 @@ Report problems in a snapshot tree.  With no REPOID, checks every repository
 under the snapshot root.
 
 Options:
-  -r, --root DIR      project root (default: directory containing this script)
+  -c, --config PATH   this deployment's reposync.conf, or the directory holding
+                      it (default: beside this script)
       --snapshot-root DIR
-                      where snapshot trees live (default: ROOT/snapshots)
+                      where snapshot trees live, overriding the config
   -q, --quiet         print only problems, not the closing summary
   -h, --help          this message
 
@@ -55,7 +58,7 @@ Exit status:
 @dataclass
 class LintOptions:
     repoids: list[str] = field(default_factory=list)
-    root: Optional[str] = None
+    config: Optional[str] = None
     snapshot_root: Optional[str] = None
     quiet: bool = False
 
@@ -69,7 +72,7 @@ class _Parser(argparse.ArgumentParser):
 
 def parse_args(argv: list[str], prog: str) -> LintOptions:
     parser = _Parser(prog=prog, add_help=False)
-    parser.add_argument("-r", "--root", metavar="DIR")
+    parser.add_argument("-c", "--config", dest="config", metavar="PATH")
     parser.add_argument("--snapshot-root", dest="snapshot_root", metavar="DIR")
     parser.add_argument("-q", "--quiet", action="store_true")
     parser.add_argument("-h", "--help", action="store_true", dest="want_help")
@@ -93,7 +96,7 @@ def parse_args(argv: list[str], prog: str) -> LintOptions:
 
     return LintOptions(
         repoids=list(ns.positionals),
-        root=ns.root,
+        config=ns.config,
         snapshot_root=ns.snapshot_root,
         quiet=ns.quiet,
     )
@@ -123,14 +126,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     prog = os.path.basename(sys.argv[0])
     opts = parse_args(argv, prog)
 
-    if opts.root:
-        if not Path(opts.root).is_dir():
-            sys.stderr.write(f"{prog}: --root does not exist\n")
-            return EX_USAGE
-        root = Path(abspath(opts.root))
-    else:
-        root = Path(abspath(os.path.dirname(sys.argv[0]) or "."))
-    snaproot = Path(abspath(opts.snapshot_root or str(root / "snapshots")))
+    try:
+        site = settings_load(
+            opts.config, opts.snapshot_root,
+            script_dir=Path(os.path.dirname(sys.argv[0]) or "."),
+        )
+    except ConfigError as exc:
+        sys.stderr.write(f"{prog}: {exc}\n")
+        return EX_USAGE
+    snaproot = site.snaproot
 
     if not snaproot.is_dir():
         sys.stderr.write(f"{prog}: snapshot root does not exist: {snaproot}\n")

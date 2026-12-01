@@ -30,8 +30,11 @@ Two commands:
 
 RHEL/SLE-family Linux with GNU coreutils, plus:
 
-- `python3` 3.9 or newer — stdlib only, nothing to install
-- `dnf` with the reposync plugin (`dnf-plugins-core`)
+- `python3.12` — stdlib only, nothing to install. The shebangs name it exactly, so
+  a host without it fails at once with `env: python3.12: No such file or directory`
+  rather than puzzlingly later. 3.11 is the real floor (`tomllib`); 3.12 is pinned
+  because that is what the end-to-end suite runs the scripts under.
+- `dnf` with the reposync and config-manager plugins (`dnf-plugins-core`)
 - `createrepo_c`
 
 Only four external commands are run: `dnf`, `createrepo_c`, `cp -al` and `du -sb`.
@@ -45,21 +48,35 @@ rather than silently making full copies.
 
 ## Setup
 
-The script derives its root from its own location, and expects a dnf configuration
-beneath it:
+A deployment lives in its own directory — ROOT — holding a dnf configuration and,
+optionally, a `reposync.conf` naming this site's values. `-c` points at it; with no
+`-c`, ROOT is the directory the script is in.
 
 ```
 <root>/
-  reposync-snapshot
+  reposync.conf       # optional — this site's values
   dnf/
     dnf.conf            # required
     repos.d/            # required — repo definitions
     vars/
     cache/
     createrepo-cache/   # created automatically
-  snapshots/            # created automatically; relocate with --snapshot-root
+  snapshots/            # created automatically; relocate with snapshot-root
     .lock               # created automatically
 ```
+
+Keeping ROOT in its own repository is the point: the tool is site-agnostic, and
+everything specific to a deployment — which repositories exist, which group owns the
+trees, where they live — sits in that directory rather than in this one.
+
+```sh
+reposync-snapshot -c ~/src/reposync-sdr sdr-sle-15-sp6-module-basesystem
+```
+
+`-c` takes either the directory or the file inside it; the two carry the same
+information, so `-c ~/src/reposync-sdr` and `-c ~/src/reposync-sdr/reposync.conf`
+are the same thing. Naming a file directly makes its parent ROOT, which is what
+`-c /etc/reposync/sdr.conf` is for.
 
 Snapshots are bulk data, so they frequently belong on a different volume from the
 config. `--snapshot-root` moves the whole tree:
@@ -84,7 +101,49 @@ reposdir=/home/hamr/src/reposync-sdr/dnf/repos.d
 varsdir=/home/hamr/src/reposync-sdr/dnf/vars
 ```
 
-Use `--root` / `--conf` if you keep the script somewhere else.
+`reposdir` and `cachedir` are read back from dnf itself — one
+`dnf -c … config-manager --dump` during preflight — rather than assumed from the
+layout. The tool therefore scans the same directory dnf will read, even if the two
+ever disagree. If dnf cannot be asked, the file is parsed, and failing that
+`ROOT/dnf/repos.d` is assumed with a warning.
+
+### The config file
+
+`reposync.conf` is **optional**: absent, every value falls back to a built-in
+default and a bare checkout still runs.
+
+```toml
+[site]
+group = "csgdev"
+umask = "0002"
+snapshot-root = "/srv/mirror/snapshots"
+arches = ["x86_64", "noarch"]
+
+# dnf-conf = "/elsewhere/dnf.conf"   # default: ROOT/dnf/dnf.conf
+
+[nexus]
+blob-store = "nersc-sdr"
+user = "admin"
+```
+
+A commented copy showing every key against its built-in default is in
+[`examples/reposync.conf`](examples/reposync.conf) — copy it into ROOT and delete
+the lines you do not want to override. The test suite parses it and asserts that
+the defaults it claims are the ones the code actually has, so it cannot quietly
+drift out of date.
+
+Precedence is **command-line flag, then environment, then this file, then the
+built-in default**. An unknown key is ignored rather than rejected, so a file
+written for a later version does not stop an earlier one running.
+
+A relative `snapshot-root` *in the file* resolves against ROOT — the file has no
+working directory, and a path written beside it should mean the directory beside
+it. A relative `--snapshot-root` *on the command line* resolves against the current
+directory instead, which is what a path typed at a shell means.
+
+**No credential belongs in this file.** ROOT is group-writable by design, and the
+[ownership remediation](#why-it-reports-instead-of-fixing) would widen anything
+left in it. See [Credentials](#credentials).
 
 ### Repo ids must be unique
 
@@ -149,8 +208,9 @@ reposync-snapshot: sdr-sle-15-sp6-module-basesystem/2026-11-20.0 complete (4213 
 See exactly what would happen, without touching anything:
 
 ```
-$ reposync-snapshot --dry-run sdr-sle-15-sp6-module-basesystem
+$ reposync-snapshot -c ~/src/reposync-sdr --dry-run sdr-sle-15-sp6-module-basesystem
 root:     /home/hamr/src/reposync-sdr
+config:   /home/hamr/src/reposync-sdr/reposync.conf
 snaproot: /home/hamr/src/reposync-sdr/snapshots
 conf:     /home/hamr/src/reposync-sdr/dnf/dnf.conf
 repo:     sdr-sle-15-sp6-module-basesystem
@@ -172,10 +232,9 @@ latest:      …/snapshots/sdr-sle-15-sp6-module-basesystem/latest -> 2026-11-20
 | `-s, --snapshot ID` | Create or resume this ID (`YYYY-MM-DD.N`). Default: today, next free N. |
 | `--retry` | Resume an ID left `failed` or `in_progress`; does not re-seed. |
 | `--force` | Discard an existing ID, complete or not, and rebuild it. |
-| `-r, --root DIR` | Project root. Default: the directory containing the script. |
-| `--snapshot-root DIR` | Where snapshot trees live. Default: `ROOT/snapshots`. May be a separate filesystem. |
-| `-c, --conf FILE` | dnf config. Default: `ROOT/dnf/dnf.conf`. |
-| `-a, --arch ARCH` | Architecture to sync, repeatable. Default: `x86_64` and `noarch`. |
+| `-c, --config PATH` | This deployment's `reposync.conf`, or the directory holding it. Default: beside the script. |
+| `--snapshot-root DIR` | Where snapshot trees live, overriding the config. Default: `ROOT/snapshots`. May be a separate filesystem. |
+| `-a, --arch ARCH` | Architecture to sync, repeatable. Overrides `arches`. Default: `x86_64` and `noarch`. |
 | `--seed ID` | Seed from this snapshot instead of the newest complete one. |
 | `--no-seed` | Start from an empty directory and download everything. |
 | `--no-seed-verify` | Skip the check for packages republished upstream under a name the seed already has. See [Why seeded packages are verified](#why-seeded-packages-are-verified). |
@@ -363,7 +422,7 @@ there.
 | | |
 |---|---|
 | Checks the `nersc-sdr` blob store exists | one `GET`, so a missing one is named up front rather than surfacing as a 400 after the snapshot has been walked |
-| Creates the repository in that blob store | fixed in `reposync_snapshot/__init__.py`; only applies at creation, since an existing repository keeps the store it was made with |
+| Creates the repository in that blob store | `blob-store` in [`reposync.conf`](#the-config-file); only applies at creation, since an existing repository keeps the store it was made with |
 | Refuses anything not `complete` | a failed or interrupted snapshot is not publishable |
 | Checks the tree against `.meta/rpms.list` | catches a snapshot that changed after it completed, before that gets copied into Nexus — costs a walk, no hashing |
 | Takes `snapshots/<repoid>/.publish.lock` | its own lock, so two publishes cannot collide and publishing never blocks a sync |
@@ -388,7 +447,7 @@ by name, but deleting from it is not this tool's job.
 | `--nexus-url URL` | Base URL of the appliance; overrides `NEXUS_URL`. |
 | `--replace` | Re-upload every file, deleting any already present. See below. |
 | `--promote` | Point the group at this snapshot once it is published. See below. |
-| `-r, --root DIR`, `--snapshot-root DIR` | As `reposync-snapshot`. |
+| `-c, --config PATH`, `--snapshot-root DIR` | As `reposync-snapshot`. |
 | `-n, --dry-run` | Report what would be created and uploaded; change nothing. |
 | `-q, --quiet` | Only report problems. |
 
@@ -510,14 +569,17 @@ Then re-run this command.  Nothing has been changed.
 ## Checking a tree
 
 ```sh
-reposync-lint                 # every repository under the snapshot root
-reposync-lint sdr-sle-15-sp6-module-basesystem
+reposync-lint -c ~/src/reposync-sdr        # every repository under the snapshot root
+reposync-lint -c ~/src/reposync-sdr sdr-sle-15-sp6-module-basesystem
 ```
 
 Exit `0` when clean, `7` when it finds something, `1` for a usage error — distinct
 so a cron wrapper can tell a dirty tree from a broken invocation. It needs no dnf
 configuration and no credentials, deliberately: any of those can be the thing that
-is wrong, and requiring them would silence the lint exactly when it is wanted.
+is wrong, and requiring them would silence the lint exactly when it is wanted. It
+reads `reposync.conf` only to find the snapshot root, and `--snapshot-root` skips
+even that — `reposync-lint --snapshot-root /mnt/restored-backup` needs no deployment
+at all.
 
 ```
 sdr-sle-15-sp6-module-basesystem
@@ -569,17 +631,19 @@ ownership, both whole-tree walks — stay out of the sync entirely.
 
 Snapshots are managed by a team, not one account, so everything the script creates is
 group-owned and group-writable. Without that, only whoever ran the first sync could
-take the next snapshot, prune, or move `latest`. Two constants in
-`reposync_snapshot/__init__.py` govern it:
+take the next snapshot, prune, or move `latest`. Two values govern it, in
+[`reposync.conf`](#the-config-file):
 
-```python
-GROUP = os.environ.get("GROUP") or "csgdev"
-UMASK = os.environ.get("UMASK") or "0002"
+```toml
+[site]
+group = "csgdev"
+umask = "0002"
 ```
 
 `0002` gives directories `0775` and files `0664` — writable by the group, still
 readable by everyone, so a webserver can serve the mirror. Both are overridable from
-the environment, which is how the test suite runs as whatever group the host provides.
+the environment as `GROUP` and `UMASK`, which is how the test suite runs as whatever
+group the host provides.
 
 Directories are created **setgid**, which is what makes this cheap: `dnf`'s downloads
 and `createrepo_c`'s `repodata/` inherit the group from their parent, so nothing has to
@@ -790,7 +854,7 @@ empty and permanent. Two consequences worth knowing:
 Parallel runs still share `$ROOT/dnf/createrepo-cache` and dnf's `cachedir`. dnf does
 its own cache locking, and `createrepo_c` cache entries are keyed per package, so
 conflicts are unlikely — but this has not been verified under real load. If you sync
-many repos in parallel and see cache errors, give each repo its own `--root`.
+many repos in parallel and see cache errors, give each repo its own ROOT.
 
 ## Known limitations
 
@@ -814,8 +878,8 @@ above.
 There are two suites, and they do different jobs. Run both.
 
 ```sh
-pytest                      # unit: 279 cases, the logic in isolation
-tests/smoke.sh              # end-to-end: 168 assertions against the real CLI
+pytest                      # unit: 329 cases, the logic in isolation
+tests/smoke.sh              # end-to-end: 197 assertions against the real CLI
 ```
 
 ### Unit tests
@@ -834,8 +898,9 @@ there is no install step and no `PYTHONPATH` to set.
 These cover what the end-to-end suite can only reach through a whole sync: snapshot
 ID ordering across the sequence field, `run.env`'s last-wins rule, `abspath` on paths
 that do not exist yet, `primary_diff`'s treatment of a changed checksum *type*, the
-mutation detector, the `repos.d` parser, and argument parsing. Being able to test
-these directly is most of the reason the Python port happened.
+mutation detector, the `repos.d` parser, argument parsing, and the configuration
+precedence chain. Being able to test these directly is most of the reason the Python
+port happened.
 
 They also cover **all** of `reposync-publish`, against a fake appliance rather than a
 mocked HTTP library. `tests/fake_nexus.py` runs an `http.server` on loopback
@@ -860,13 +925,26 @@ The mocks mean this runs anywhere with GNU coreutils, including macOS, in a seco
 so. It covers sequencing, seeding and hardlink dedup, `--delete` isolation between
 snapshots, idempotency, the failure/retry/interrupted paths, `--force`, pruning,
 `--snapshot-root`, per-repo locking, group ownership, seed verification, repo id
-uniqueness and argument validation. It forces `GROUP` to one the invoking user is
+uniqueness, argument validation, the configuration file and where `repos.d` is
+discovered from. It forces `GROUP` to one the invoking user is
 actually in, so the ownership checks run unprivileged anywhere.
+
+Every section but the last deliberately writes no `reposync.conf`, so the bulk of
+its assertions double as a check that the tool still works with no configuration
+file at all; the last section is the one that writes one. It is
+likewise the only suite that *executes* the scripts, so it is what catches a broken
+shebang — the unit tests import the package and would not notice.
 
 `SCRIPT=` matters more than it looks: the suite is a black-box harness that only
 knows the CLI, the exit codes, the on-disk layout and the message text. That is what
 makes it usable as an acceptance test for a reimplementation rather than only for the
 code it grew up with.
+
+The mock `dnf` answers `config-manager --dump`, because that is how the tool
+discovers `reposdir` and `cachedir`. `MOCK_REPOSDIR` makes its answer differ from
+what `dnf.conf` says — the divergence the discovery exists to handle — and
+`MOCK_NO_CONFIG_MANAGER` makes it fail like a host without `dnf-plugins-core`, so
+both fallbacks are covered rather than only reachable by accident.
 
 The seed verification tests are worth knowing about, because the mock reproduces the
 two librepo behaviours the feature exists for. `MOCK_REPUBLISHED` gives a package new
@@ -896,10 +974,13 @@ Two entry points over one package, which is what makes a second command cheap �
 than reimplementing them.
 
 ```
+examples/
+    reposync.conf            # commented, every key against its default
 reposync-snapshot            # entry point: take a snapshot
 reposync-publish             # entry point: push one to Nexus
 reposync-lint                # entry point: report problems in a tree
 reposync_snapshot/
+    settings.py     # reposync.conf, the precedence chain, the shared settings object
     cli.py          # argparse and the usage text
     run.py          # the sync flow: preflight, lock, claim, seed, sync, publish
     snapshot.py     # ids, sequencing, status, run.env, rpms.list

@@ -11,8 +11,8 @@ import stat
 
 import pytest
 
-import reposync_snapshot
 from reposync_snapshot import lint, ownership
+from reposync_snapshot.settings import settings
 from reposync_snapshot.lint import cheap_findings, deep_findings, human, render
 from reposync_snapshot.snapshot import Snapshot, newest_complete, write_rpm_list
 
@@ -24,9 +24,7 @@ def group_is_ours(monkeypatch):
     """Point GROUP at the invoking user's own, so ownership checks pass by default."""
     import grp
     name = grp.getgrgid(os.getgid()).gr_name
-    monkeypatch.setattr(reposync_snapshot, "GROUP", name)
-    monkeypatch.setattr(ownership, "GROUP", name)
-    monkeypatch.setattr(lint, "GROUP", name)
+    monkeypatch.setattr(settings, "group", name)
     return name
 
 

@@ -12,8 +12,8 @@ import stat
 
 import pytest
 
-import reposync_snapshot
 from reposync_snapshot import ownership
+from reposync_snapshot.settings import settings
 
 PRIMARY_GROUP = grp.getgrgid(os.getgid()).gr_name
 
@@ -38,8 +38,7 @@ needs_two_groups = pytest.mark.skipif(
 @pytest.fixture(autouse=True)
 def group_is_ours(monkeypatch):
     """Point GROUP at the invoking user's own group for the duration."""
-    monkeypatch.setattr(reposync_snapshot, "GROUP", PRIMARY_GROUP)
-    monkeypatch.setattr(ownership, "GROUP", PRIMARY_GROUP)
+    monkeypatch.setattr(settings, "group", PRIMARY_GROUP)
     return PRIMARY_GROUP
 
 

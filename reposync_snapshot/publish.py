@@ -13,7 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import EX_FS, EX_NEXUS, EX_OK, EX_STATE, EX_USAGE, NEXUS_BLOB_STORE
+from . import EX_FS, EX_NEXUS, EX_OK, EX_STATE, EX_USAGE
+from .settings import settings
 from . import external
 from .nexus import Credentials, Nexus, NexusError, valid_repo_name
 from .snapshot import (
@@ -322,7 +323,7 @@ def publish(
     # Before the local checks, which walk the whole snapshot: this is one GET,
     # and the blob store is needed either way, since creating a group names it
     # too.
-    check_blob_store(nexus, NEXUS_BLOB_STORE, creds.url)
+    check_blob_store(nexus, settings.nexus_blob_store, creds.url)
 
     # The local checks below exist to protect the *upload*.  Promotion is a
     # Nexus operation and the local tree is beside the point, so when the copy

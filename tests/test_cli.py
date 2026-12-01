@@ -10,7 +10,8 @@ integration suite only exercises incidentally.
 import pytest
 
 from reposync_snapshot import EX_USAGE
-from reposync_snapshot.cli import DEFAULT_ARCHES, parse_args, usage_text
+from reposync_snapshot.cli import parse_args, usage_text
+from reposync_snapshot.settings import DEFAULT_ARCHES
 
 PROG = "reposync-snapshot"
 
@@ -36,8 +37,10 @@ def usage_error(capsys):
 #-- defaults ------------------------------------------------------------------
 
 
-def test_bare_repoid_gets_the_default_arches():
-    assert parse("myrepo").arches == DEFAULT_ARCHES
+def test_arches_are_left_empty_for_the_config_to_fill():
+    # The default now lives in settings, so an unspecified -a means "whatever the
+    # configuration says" rather than being decided here.
+    assert parse("myrepo").arches == []
 
 
 def test_defaults_are_the_permissive_ones():
@@ -52,8 +55,7 @@ def test_defaults_are_the_permissive_ones():
 
 def test_unset_paths_stay_none_for_later_defaulting_against_root():
     opts = parse("myrepo")
-    assert opts.root is None
-    assert opts.conf is None
+    assert opts.config is None
     assert opts.snapshot_root is None
 
 
@@ -77,8 +79,7 @@ def test_negating_flags(flag, attr):
 @pytest.mark.parametrize("short,long,args", [
     ("-k", "--keep", ["3"]),
     ("-s", "--snapshot", ["2026-01-01.0"]),
-    ("-r", "--root", ["/tmp"]),
-    ("-c", "--conf", ["/tmp/c"]),
+    ("-c", "--config", ["/tmp/c"]),
 ])
 def test_short_and_long_forms_agree(short, long, args):
     assert parse(short, *args, "r") == parse(long, *args, "r")
@@ -145,7 +146,7 @@ def test_help_exits_zero_on_stdout(capsys):
 
 
 @pytest.mark.parametrize("flag", [
-    "--snapshot", "--retry", "--force", "--root", "--snapshot-root", "--conf",
+    "--snapshot", "--retry", "--force", "--config", "--snapshot-root",
     "--arch", "--seed", "--no-seed", "--no-seed-verify", "--keep", "--dry-run",
     "--no-createrepo", "--no-latest", "--quiet", "--help",
 ])

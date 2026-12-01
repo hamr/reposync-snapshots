@@ -1,6 +1,6 @@
 """A minimal Sonatype Nexus client, stdlib only.
 
-urllib rather than requests: the README promises "python3 3.9 or newer -- stdlib
+urllib rather than requests: the README promises "python3 3.12 -- stdlib
 only, nothing to install", and a publisher is not a good enough reason to give that
 up.  Only four operations are needed, none of them exotic.
 
@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Optional
 
-from . import DEFAULT_NEXUS_USER, NEXUS_BLOB_STORE
+from .settings import settings
 
 # Nexus rejects names outside this shape with a 400 that does not say which part
 # offended.  Checking first lets us name the offender instead.
@@ -61,7 +61,7 @@ class Credentials:
         here rather than reaching the appliance and coming back 401.
         """
         url = (url or os.environ.get("NEXUS_URL", "")).strip()
-        user = os.environ.get("NEXUS_USER", "").strip() or DEFAULT_NEXUS_USER
+        user = os.environ.get("NEXUS_USER", "").strip() or settings.nexus_user
         secret = os.environ.get("NEXUS_TOKEN", "").strip()
 
         problems = []
@@ -135,12 +135,15 @@ class Nexus:
                 return True
         return False
 
-    def create_raw_hosted(self, name: str, blob_store: str = NEXUS_BLOB_STORE) -> None:
+    def create_raw_hosted(self, name: str, blob_store: Optional[str] = None) -> None:
         """Create a raw hosted repo.
 
-        The blob store is fixed in __init__.py rather than passed per run: it is a
-        property of the appliance.  The argument exists so tests can vary it.
+        The blob store comes from the configuration rather than per run: it is a
+        property of the appliance.  The argument exists so tests can vary it, and
+        it is resolved here rather than as a default, because a default would be
+        evaluated at import -- before any configuration has been loaded.
         """
+        blob_store = blob_store or settings.nexus_blob_store
         body = json.dumps({
             "name": name,
             "online": True,
@@ -181,7 +184,7 @@ class Nexus:
             "name": name,
             "online": True,
             "storage": {
-                "blobStoreName": NEXUS_BLOB_STORE,
+                "blobStoreName": settings.nexus_blob_store,
                 "strictContentTypeValidation": False,
             },
             "group": {"memberNames": [member]},

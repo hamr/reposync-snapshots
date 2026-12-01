@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from . import GROUP, external
+from . import external
 from .ownership import OwnershipError, check_ownership
 from .snapshot import (
     STATUS_COMPLETE,

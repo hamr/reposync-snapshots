@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env python3.12
 #
 # reposync-snapshot -- dated, hardlink-deduplicated snapshots of an RPM repository.
 #
@@ -6,7 +6,7 @@
 # its directory on sys.path and the import resolves without any path juggling.
 #
 # Requires GNU coreutils (cp -al, du -sb), dnf (with the reposync plugin) and
-# createrepo_c.  Python 3.9+.
+# createrepo_c.  Python 3.12.
 
 import sys
 

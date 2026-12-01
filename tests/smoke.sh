@@ -100,7 +100,7 @@ for a in "$@"; do
     --download-metadata) meta=1 ;;
     --delete)           del=1 ;;
     --repo=*|--repoid=*) repoid=${a#*=} ;;
-    makecache|reposync) sub=$a ;;
+    makecache|reposync|config-manager) sub=$a ;;
     -*)                 ;;
     *)                  [[ $prev == -c ]] && conf=$a ;;
   esac
@@ -130,6 +130,27 @@ emit_repodata() {   # emit_repodata DIR
     printf '</metadata>\n'
   } | gzip >"$1/primary.xml.gz"
 }
+
+# `config-manager --dump` is how the tool discovers reposdir and cachedir, so the
+# mock has to answer it or the suite only ever exercises the fallback.  Echoes the
+# config back in dnf's `key = value` form, including the defaults dnf supplies for
+# keys the file omits -- which is the whole reason for asking dnf instead of parsing.
+# $MOCK_NO_CONFIG_MANAGER makes it fail like a host without dnf-plugins-core.
+if [[ $sub == config-manager ]]; then
+  [[ -n ${MOCK_NO_CONFIG_MANAGER:-} ]] && { echo "No such command: config-manager" >&2; exit 1; }
+  echo "[main]"
+  for key in cachedir reposdir; do
+    v=$(sed -n "s/^[[:space:]]*$key[[:space:]]*=[[:space:]]*//p" "$conf" 2>/dev/null | tail -1)
+    case $key in
+      cachedir) echo "$key = ${v:-/var/cache/dnf}" ;;
+      # $MOCK_REPOSDIR makes dnf's answer differ from the file's, which is the
+      # divergence the discovery exists to handle.
+      reposdir) echo "$key = ${MOCK_REPOSDIR:-${v:-/etc/yum.repos.d, /etc/distro.repos.d}}" ;;
+    esac
+  done
+  echo "best = True"
+  exit 0
+fi
 
 if [[ $sub == makecache ]]; then
   cache=$(sed -n 's/^[[:space:]]*cachedir[[:space:]]*=[[:space:]]*//p' "$conf" 2>/dev/null | tail -1)
@@ -190,7 +211,7 @@ export PATH=$BIN:$PATH
 
 #--- helpers ------------------------------------------------------------------
 
-run() { "$SCRIPT" --root "$ROOT" "$@" 2>&1; }
+run() { "$SCRIPT" -c "$ROOT" "$@" 2>&1; }
 
 check() { # check DESC EXPECTED ACTUAL
   if [[ $2 == "$3" ]]; then printf '  ok    %s\n' "$1"; (( PASS++ ))
@@ -365,7 +386,7 @@ out=$(run 2>&1); check "no repoid -> 1" 1 "$?"
 out=$(run a b 2>&1); grepped "two repoids rejected" 'exactly one REPOID' "$out"
 out=$(run -s nope "$REPO" 2>&1); grepped "bad id rejected" 'YYYY-MM-DD.N' "$out"
 out=$(run --retry --force "$REPO" 2>&1); grepped "retry+force rejected" 'mutually exclusive' "$out"
-out=$(run --conf /nonexistent "$REPO" 2>&1); grepped "missing conf rejected" 'dnf config not found' "$out"
+out=$(run -c /nonexistent "$REPO" 2>&1); grepped "missing config rejected" 'no such config file or directory' "$out"
 
 echo "  (a repo id dnf does not define is refused before anything is created)"
 before=$(ls "$ROOT/snapshots" | sort)
@@ -431,7 +452,7 @@ ALT=$LAB/elsewhere/snaps
 # Compare the whole set before and after rather than naming a specific id: which
 # number comes next depends on how many snapshots earlier sections happened to make.
 before=$(ls -d "$S"/*.* 2>/dev/null | sort)
-out=$("$SCRIPT" --root "$ROOT" --snapshot-root "$ALT" -q "$REPO" 2>&1); rc=$?
+out=$("$SCRIPT" -c "$ROOT" --snapshot-root "$ALT" -q "$REPO" 2>&1); rc=$?
 check "exit 0" 0 "$rc"
 checkf "snapshot created under alt root" "$ALT/$REPO/$TODAY.0/repodata/repomd.xml"
 check "status complete" complete "$(cat "$ALT/$REPO/$TODAY.0/.meta/status" 2>/dev/null)"
@@ -440,17 +461,17 @@ checkf "lock lives with the repo" "$ALT/$REPO/.lock"
 checkno "no tree-level lock" "$ALT/.lock"
 check "nothing new under default root" "$before" "$(ls -d "$S"/*.* 2>/dev/null | sort)"
 echo "  (second run seeds within the alt root)"
-out=$("$SCRIPT" --root "$ROOT" --snapshot-root "$ALT" -q "$REPO" 2>&1); rc=$?
+out=$("$SCRIPT" -c "$ROOT" --snapshot-root "$ALT" -q "$REPO" 2>&1); rc=$?
 check "exit 0" 0 "$rc"
 check "seeded from alt .0" "$TODAY.0" \
   "$(sed -n 's/^seed=//p' "$ALT/$REPO/$TODAY.1/.meta/run.env" | tail -1)"
 check "hardlinked within alt root" 2 \
   "$(stat -c %h "$ALT/$REPO/$TODAY.1/Packages/foo-1.0-1.x86_64.rpm")"
-out=$("$SCRIPT" --root "$ROOT" --snapshot-root "$ALT" --dry-run "$REPO" 2>&1)
+out=$("$SCRIPT" -c "$ROOT" --snapshot-root "$ALT" --dry-run "$REPO" 2>&1)
 grepped "dry run reports snaproot" "snaproot: $ALT" "$out"
 echo "  (relative path is resolved against cwd)"
 mkdir -p "$LAB/rel"
-out=$(cd "$LAB/rel" && "$SCRIPT" --root "$ROOT" --snapshot-root ./here --dry-run "$REPO" 2>&1)
+out=$(cd "$LAB/rel" && "$SCRIPT" -c "$ROOT" --snapshot-root ./here --dry-run "$REPO" 2>&1)
 grepped "relative snaproot made absolute" "snaproot: $LAB/rel/here" "$out"
 
 #--- 14. repo id uniqueness ---------------------------------------------------
@@ -637,6 +658,131 @@ second=$(readlink "$ROOT/snapshots/$NEW/latest")
 check "still hardlinked to the head" \
   "$(stat -c %i "$ROOT/snapshots/$NEW/$head/Packages/bar-2.0-1.noarch.rpm")" \
   "$(stat -c %i "$ROOT/snapshots/$NEW/$second/Packages/bar-2.0-1.noarch.rpm")"
+
+#-- 18 -----------------------------------------------------------------------
+echo
+echo "18. the site configuration file"
+
+# Every other section runs with no reposync.conf at all, which is the baseline
+# worth stating outright rather than leaving implied.
+out=$(run --dry-run "$REPO")
+grepped "no config file is reported as none" "config:   none" "$out"
+
+# The group has to be one that exists here, since preflight resolves it before
+# printing anything.  Precedence is shown with umask instead, which is a string
+# the tool only reports.
+CFGROOT=$LAB/cfg
+mkdir -p "$CFGROOT/dnf/repos.d"
+cp "$ROOT/dnf/dnf.conf" "$CFGROOT/dnf/dnf.conf"
+cp "$ROOT"/dnf/repos.d/*.repo "$CFGROOT/dnf/repos.d/"
+cat >"$CFGROOT/reposync.conf" <<EOF
+[site]
+group = "$GROUP"
+umask = "0027"
+snapshot-root = "trees"
+arches = ["aarch64"]
+EOF
+
+# GROUP is exported for the whole suite and outranks the file, so the file layer
+# is only observable with it out of the way.
+cfg() { env -u GROUP -u UMASK "$SCRIPT" -c "$CFGROOT" "$@" 2>&1; }
+
+out=$(cfg --dry-run "$REPO")
+grepped "names the file it read" "config:   $CFGROOT/reposync.conf" "$out"
+grepped "group comes from the file" "group:    $GROUP" "$out"
+grepped "umask comes from the file" "umask:    0027" "$out"
+grepped "arches come from the file" "arch=aarch64" "$out"
+
+echo "  (a relative snapshot-root in the file is relative to ROOT, not the cwd)"
+out=$(cd / && env -u GROUP -u UMASK "$SCRIPT" -c "$CFGROOT" --dry-run "$REPO" 2>&1)
+grepped "snaproot resolved against ROOT" "snaproot: $CFGROOT/trees" "$out"
+
+echo "  (-c takes the file itself just as well as the directory)"
+out=$(env -u GROUP -u UMASK "$SCRIPT" -c "$CFGROOT/reposync.conf" --dry-run "$REPO" 2>&1)
+grepped "a file argument gives the same root" "root:     $CFGROOT" "$out"
+grepped "a file argument gives the same umask" "umask:    0027" "$out"
+
+echo "  (the environment outranks the file, and a flag outranks both)"
+out=$(env -u GROUP UMASK=0077 "$SCRIPT" -c "$CFGROOT" --dry-run "$REPO" 2>&1)
+grepped "environment beats the file" "umask:    0077" "$out"
+out=$(cfg --snapshot-root "$LAB/flagged" --dry-run "$REPO")
+grepped "flag beats the file" "snaproot: $LAB/flagged" "$out"
+out=$(cfg -a x86_64 --dry-run "$REPO")
+grepped "-a beats the file" "arch=x86_64" "$out"
+
+echo "  (the file shipped in examples/ is accepted by the real CLI)"
+# The unit tests parse it; this is the only check that runs it through the tool.
+# Its group is the project default, which does not exist here, so GROUP stands in
+# -- which also demonstrates the environment outranking the file.
+EXROOT=$LAB/example
+mkdir -p "$EXROOT/dnf/repos.d"
+cp "$ROOT/dnf/dnf.conf" "$EXROOT/dnf/dnf.conf"
+cp "$ROOT"/dnf/repos.d/*.repo "$EXROOT/dnf/repos.d/"
+EXAMPLE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/examples/reposync.conf
+if [[ -f $EXAMPLE ]]; then
+  cp "$EXAMPLE" "$EXROOT/reposync.conf"
+  out=$(env -u UMASK "$SCRIPT" -c "$EXROOT" --dry-run "$REPO" 2>&1); rc=$?
+  check "exit 0" 0 "$rc"
+  grepped "its umask is used" "umask:    0002" "$out"
+  grepped "its arches are used" "arch=x86_64.*arch=noarch" "$out"
+  grepped "its relative snapshot-root lands in ROOT" "snaproot: $EXROOT/snapshots" "$out"
+else
+  printf '  FAIL  examples/reposync.conf is missing\n'; (( FAIL++ ))
+fi
+
+echo "  (an unknown key is ignored, so a newer file does not stop an older tool)"
+printf '[site]\ngroup = "%s"\nfuture-option = true\n' "$GROUP" >"$CFGROOT/reposync.conf"
+out=$(cfg --dry-run "$REPO"); rc=$?
+check "exit 0" 0 "$rc"
+grepped "group still read" "group:    $GROUP" "$out"
+
+echo "  (a broken file names itself rather than raising a traceback)"
+printf '[site\ngroup = oops\n' >"$CFGROOT/reposync.conf"
+out=$(cfg --dry-run "$REPO"); rc=$?
+check "exit 1" 1 "$rc"
+grepped "says which file" "$CFGROOT/reposync.conf" "$out"
+check "no traceback" "" "$(grep -c Traceback <<<"$out" | tr -d ' ' | sed 's/^0$//')"
+
+#-- 19 -----------------------------------------------------------------------
+echo
+echo "19. where repos.d comes from"
+
+# The tool used to read $ROOT/dnf/repos.d by construction while dnf read whatever
+# reposdir resolved to.  They agreed only by convention, and the repo-id check
+# would have scanned the wrong directory the moment they stopped agreeing.
+ELSEWHERE=$LAB/elsewhere/repos.d
+mkdir -p "$ELSEWHERE"
+cat >"$ELSEWHERE/only-here.repo" <<EOF
+[sdr-only-defined-elsewhere]
+name=elsewhere
+baseurl=https://example.invalid/elsewhere
+EOF
+
+echo "  (a repo defined only where dnf points is found)"
+out=$(MOCK_REPOSDIR=$ELSEWHERE run --dry-run sdr-only-defined-elsewhere); rc=$?
+check "exit 0" 0 "$rc"
+grepped "no such-repo-id refusal" "repo:     sdr-only-defined-elsewhere" "$out"
+
+echo "  (and one defined only where the old code would have looked is not)"
+out=$(MOCK_REPOSDIR=$ELSEWHERE run --dry-run "$REPO" 2>&1); rc=$?
+check "exit 1" 1 "$rc"
+grepped "refused as unknown" "no such repo id in the dnf configuration: $REPO" "$out"
+
+echo "  (without config-manager it falls back to parsing dnf.conf)"
+out=$(MOCK_NO_CONFIG_MANAGER=1 run --dry-run "$REPO"); rc=$?
+check "exit 0" 0 "$rc"
+grepped "no warning, the file answered" "repo:     $REPO" "$out"
+check "did not have to guess" "" \
+  "$(grep -c 'dnf did not report reposdir' <<<"$out" | tr -d ' ' | sed 's/^0$//')"
+
+echo "  (with neither, it guesses the conventional place and says so)"
+NOREPOSDIR=$LAB/norepos
+mkdir -p "$NOREPOSDIR/dnf/repos.d"
+cp "$ROOT"/dnf/repos.d/*.repo "$NOREPOSDIR/dnf/repos.d/"
+printf '[main]\ncachedir=%s/dnf/cache\n' "$NOREPOSDIR" >"$NOREPOSDIR/dnf/dnf.conf"
+out=$(MOCK_NO_CONFIG_MANAGER=1 "$SCRIPT" -c "$NOREPOSDIR" --dry-run "$REPO" 2>&1); rc=$?
+check "exit 0" 0 "$rc"
+grepped "warns that it guessed" "dnf did not report reposdir; assuming $NOREPOSDIR/dnf/repos.d" "$out"
 
 echo
 printf '%s\n' "----------------------------------------"

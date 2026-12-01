@@ -25,7 +25,7 @@ import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from reposync_snapshot import NEXUS_BLOB_STORE
+from reposync_snapshot.settings import settings
 
 PAGE_SIZE = 10
 
@@ -36,7 +36,7 @@ class FakeNexusState:
     def __init__(self):
         # Seeded with the store the package is configured to use, so tests of
         # everything else are not all about blob stores.
-        self.blob_stores: set[str] = {"default", NEXUS_BLOB_STORE}
+        self.blob_stores: set[str] = {"default", settings.nexus_blob_store}
         self.repositories: dict[str, dict] = {}
         self.assets: dict[str, dict[str, bytes]] = {}
         self.requests: list[tuple[str, str]] = []

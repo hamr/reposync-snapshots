@@ -18,12 +18,7 @@ from . import (
     EX_REPOSYNC,
     EX_STATE,
     EX_USAGE,
-    GROUP,
-    UMASK,
 )
-
-DEFAULT_ARCHES = ["x86_64", "noarch"]
-
 
 def usage_text(prog: str) -> str:
     return f"""\
@@ -35,12 +30,14 @@ Options:
   -s, --snapshot ID   snapshot to create or resume (default: today, next sequence)
       --retry         resume an ID left in failed/in_progress state; do not re-seed
       --force         discard an existing ID (complete or not) and rebuild it
-  -r, --root DIR      project root (default: directory containing this script)
+  -c, --config PATH   this deployment's reposync.conf, or the directory holding
+                      it.  Its directory is ROOT, from which the dnf config and
+                      the snapshot root are derived unless the file says
+                      otherwise.  Default: beside this script.
       --snapshot-root DIR
-                      where snapshot trees live (default: ROOT/snapshots).  May be on
-                      a different filesystem from ROOT; snapshots only hardlink to
-                      each other, never back to the project root.
-  -c, --conf FILE     dnf config (default: ROOT/dnf/dnf.conf)
+                      where snapshot trees live, overriding the config.  May be
+                      on a different filesystem from ROOT; snapshots only
+                      hardlink to each other, never back to the project root.
   -a, --arch ARCH     architecture to sync, repeatable (default: x86_64 noarch)
       --seed ID       seed from this snapshot instead of the newest complete one
       --no-seed       start from an empty directory and download everything
@@ -56,10 +53,9 @@ Options:
   -h, --help          this message
 
 Ownership:
-  Everything created is group-owned by '{GROUP}' and group-writable (umask {UMASK}),
-  set by GROUP and UMASK in reposync_snapshot/__init__.py.  Existing files
-  are never modified: if the tree is in the wrong group, the run stops and prints
-  the commands to fix it.
+  Everything created is group-owned and group-writable, per the group and
+  umask settings.  Existing files are never modified: if the tree is in the
+  wrong group, the run stops and prints the commands to fix it.
 
 Exit status:
   0  success, including "already complete, nothing to do"
@@ -73,13 +69,12 @@ Exit status:
 
 @dataclass
 class Options:
-    """Everything the command line can set, before any defaulting against ROOT."""
+    """Everything the command line can set, before the configuration is read."""
 
     repoid: str = ""
     snapshot_id: Optional[str] = None
-    root: Optional[str] = None
+    config: Optional[str] = None
     snapshot_root: Optional[str] = None
-    conf: Optional[str] = None
     seed_id: Optional[str] = None
     arches: list[str] = field(default_factory=list)
     keep: int = 0
@@ -107,9 +102,8 @@ def _build_parser(prog: str) -> _Parser:
     p.add_argument("-s", "--snapshot", dest="snapshot_id", metavar="ID")
     p.add_argument("--retry", dest="do_retry", action="store_true")
     p.add_argument("--force", dest="do_force", action="store_true")
-    p.add_argument("-r", "--root", metavar="DIR")
     p.add_argument("--snapshot-root", dest="snapshot_root", metavar="DIR")
-    p.add_argument("-c", "--conf", metavar="FILE")
+    p.add_argument("-c", "--config", dest="config", metavar="PATH")
     p.add_argument("-a", "--arch", dest="arches", action="append", default=[])
     p.add_argument("--seed", dest="seed_id", metavar="ID")
     p.add_argument("--no-seed", dest="do_seed", action="store_false")
@@ -162,11 +156,10 @@ def parse_args(argv: list[str], prog: str) -> Options:
     return Options(
         repoid=repoid,
         snapshot_id=ns.snapshot_id,
-        root=ns.root,
+        config=ns.config,
         snapshot_root=ns.snapshot_root,
-        conf=ns.conf,
         seed_id=ns.seed_id,
-        arches=ns.arches or list(DEFAULT_ARCHES),
+        arches=ns.arches,
         keep=int(ns.keep),
         do_retry=ns.do_retry,
         do_force=ns.do_force,
