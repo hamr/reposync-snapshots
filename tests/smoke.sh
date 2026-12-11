@@ -92,13 +92,14 @@ cat >"$BIN/dnf" <<'EOF'
 # checksum -- an upstream rebuild under the same NEVRA, the one case that makes
 # reposync rewrite a seeded file in place.
 [[ $1 == --version ]] && { echo "4.14.0 (mock)"; exit 0; }
-dl= ; meta=0 ; del=0 ; conf= ; repoid= ; sub=
+dl= ; meta=0 ; del=0 ; rt=0 ; conf= ; repoid= ; sub=
 prev=
 for a in "$@"; do
   case $a in
     --download-path=*)  dl=${a#*=} ;;
     --download-metadata) meta=1 ;;
     --delete)           del=1 ;;
+    --remote-time)      rt=1 ;;
     --repo=*|--repoid=*) repoid=${a#*=} ;;
     makecache|reposync|config-manager) sub=$a ;;
     -*)                 ;;
@@ -179,7 +180,11 @@ for p in $want; do
               printf 'rpmdata:%s:clobbered' "$p" >"$dl/Packages/$p"; continue ;;
   esac
   [[ -f $dl/Packages/$p ]] ||
-    { echo "[MOCK] downloading $p"; pkg_content "$p" >"$dl/Packages/$p"; }
+    { echo "[MOCK] downloading $p"; pkg_content "$p" >"$dl/Packages/$p"
+      # --remote-time: a downloaded file gets upstream's mtime, not now's.  Only
+      # files actually transferred -- a skipped one keeps whatever it had, which
+      # is what stops the mutation check firing on every seeded package.
+      (( rt )) && touch -t 202001011200 "$dl/Packages/$p"; }
 done
 if (( del )); then
   for f in "$dl"/Packages/*.rpm; do
@@ -242,6 +247,7 @@ check "exit 0" 0 "$rc"
 grepped "picks .0" 'snapshot: .*2[0-9-]*\.0' "$out"
 grepped "no seed" 'seed: *none' "$out"
 grepped "passes --norepopath" '\-\-norepopath' "$out"
+grepped "passes --remote-time" '\-\-remote-time' "$out"
 grepped "passes both arches" 'arch=x86_64.*arch=noarch' "$out"
 checkno "created nothing" "$S"
 checkno "dry run leaves no lock" "$S/.lock"
@@ -582,6 +588,10 @@ echo "  (a package rebuilt upstream under the same name is unlinked, not clobber
 seed=$(readlink "$S/latest")
 seed_ino=$(stat -c %i "$S/$seed/Packages/$FOO")
 seed_bar_ino=$(stat -c %i "$S/$seed/Packages/$BAR")
+# --remote-time only applies to what is actually transferred.  If dnf applied it
+# to skipped files too, every seeded package's ctime would move on every run and
+# the mutation check would cry wolf -- so this is worth pinning, not assuming.
+seed_bar_stamp=$(stat -c '%X %Y %Z' "$S/$seed/Packages/$BAR")
 out=$(MOCK_REPUBLISHED="$FOO" MOCK_REV=1700000099 run "$REPO" 2>&1); rc=$?
 new=$(readlink "$S/latest")
 check "exit 0" 0 "$rc"
@@ -597,6 +607,12 @@ check "seed keeps its own inode" "$seed_ino" "$(stat -c %i "$S/$seed/Packages/$F
 check "seed keeps the original content" "rpmdata:$FOO" "$(cat "$S/$seed/Packages/$FOO")"
 check "no mutation detected" "" "$(ev "$new" seed_mutated)"
 checkno "no mutation evidence file" "$S/$new/.meta/seed-mutated.list"
+
+echo "  (--remote-time backdates a download, and leaves a skipped file alone)"
+check "the rebuilt package carries upstream's time" "2020" \
+  "$(date -r "$S/$new/Packages/$FOO" +%Y)"
+check "the skipped package's timestamps did not move" "$seed_bar_stamp" \
+  "$(stat -c '%X %Y %Z' "$S/$new/Packages/$BAR")"
 
 echo "  (dedup is preserved for everything that did not change)"
 check "bar is still shared with the seed" "$seed_bar_ino" \

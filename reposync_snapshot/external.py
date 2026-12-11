@@ -105,6 +105,11 @@ def reposync_cmd(conf: Path, repoid: str, snap: Path, arches: Sequence[str]) -> 
         "dnf", "-c", str(conf), "reposync",
         f"--repoid={repoid}",
         "--delete", "--newest-only", "--download-metadata", "--norepopath",
+        # Give downloads upstream's mtime rather than the moment they landed, so
+        # a package's timestamp says when it was published.  Snapshots are dated
+        # by their directory name already; the file dates are better spent
+        # carrying something the directory cannot.
+        "--remote-time",
         f"--download-path={snap}",
     ]
     cmd += [f"--arch={a}" for a in arches]

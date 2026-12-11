@@ -220,7 +220,7 @@ verify:   compare 2026-11-20.0 metadata against upstream
 group:    csgdev
 umask:    0002
 keep:     all
-reposync:    dnf -c …/dnf.conf reposync --repoid=… --delete --newest-only …
+reposync:    dnf -c …/dnf.conf reposync --repoid=… --delete --newest-only --remote-time …
 createrepo:  createrepo_c --cachedir … -x .meta/\* …
 latest:      …/snapshots/sdr-sle-15-sp6-module-basesystem/latest -> 2026-11-20.1
 ```
@@ -800,7 +800,7 @@ for entry in 2026-11-19.0/*; do
 done
 
 dnf … reposync --delete --newest-only --download-metadata --norepopath \
-    --download-path=snapshots/<repoid>/2026-11-20.0
+    --remote-time --download-path=snapshots/<repoid>/2026-11-20.0
 ```
 
 Between those two steps the seed is verified and any republished package is unlinked,
@@ -813,6 +813,15 @@ Whatever directory structure upstream uses is preserved as-is.
 keeps its own link to them, so pruning or deleting any snapshot is always safe.
 `--norepopath` is required — without it `reposync` would nest the tree one level deeper
 under a second `<repoid>/`.
+
+`--remote-time` gives each downloaded file upstream's modification time rather than
+the moment it landed. The snapshot is dated by its directory name already, so the
+file timestamps are better spent carrying when a package was *published*; it also
+makes two snapshots of an unchanged repository compare equal under `rsync -t` and
+similar. It applies only to files actually transferred — a package skipped because
+its checksum already matches keeps the timestamp it had, which is what stops
+[mutation detection](#why-seeded-packages-are-verified) reporting every seeded
+package on every run.
 
 Pruning (`--keep N`) only counts and removes **complete** snapshots. Failed ones are
 reported but never deleted automatically; they are evidence. Note that pruning to zero
@@ -879,7 +888,7 @@ There are two suites, and they do different jobs. Run both.
 
 ```sh
 pytest                      # unit: 329 cases, the logic in isolation
-tests/smoke.sh              # end-to-end: 197 assertions against the real CLI
+tests/smoke.sh              # end-to-end: 200 assertions against the real CLI
 ```
 
 ### Unit tests
