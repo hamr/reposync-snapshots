@@ -588,10 +588,11 @@ echo "  (a package rebuilt upstream under the same name is unlinked, not clobber
 seed=$(readlink "$S/latest")
 seed_ino=$(stat -c %i "$S/$seed/Packages/$FOO")
 seed_bar_ino=$(stat -c %i "$S/$seed/Packages/$BAR")
-# --remote-time only applies to what is actually transferred.  If dnf applied it
-# to skipped files too, every seeded package's ctime would move on every run and
-# the mutation check would cry wolf -- so this is worth pinning, not assuming.
-seed_bar_stamp=$(stat -c '%X %Y %Z' "$S/$seed/Packages/$BAR")
+# --remote-time only applies to what is actually transferred, so a skipped file
+# keeps the mtime it already had.  Only mtime: ctime legitimately moves on every
+# seeded run, because cp -al changes the inode's link count, and atime moves
+# whenever anything reads the file.
+seed_bar_mtime=$(stat -c %Y "$S/$seed/Packages/$BAR")
 out=$(MOCK_REPUBLISHED="$FOO" MOCK_REV=1700000099 run "$REPO" 2>&1); rc=$?
 new=$(readlink "$S/latest")
 check "exit 0" 0 "$rc"
@@ -611,8 +612,13 @@ checkno "no mutation evidence file" "$S/$new/.meta/seed-mutated.list"
 echo "  (--remote-time backdates a download, and leaves a skipped file alone)"
 check "the rebuilt package carries upstream's time" "2020" \
   "$(date -r "$S/$new/Packages/$FOO" +%Y)"
-check "the skipped package's timestamps did not move" "$seed_bar_stamp" \
-  "$(stat -c '%X %Y %Z' "$S/$new/Packages/$BAR")"
+check "the skipped package's mtime did not move" "$seed_bar_mtime" \
+  "$(stat -c %Y "$S/$new/Packages/$BAR")"
+# What this does NOT cover: dnf stamping a file it skipped would move ctime, not
+# mtime, and the mutation detector that would catch it compares second-granular
+# timestamps -- the mock finishes inside one second, so the bump is invisible
+# here.  A real sync takes minutes, so there the detector is the guard.  See
+# "Why seeded packages are verified" in the README.
 
 echo "  (dedup is preserved for everything that did not change)"
 check "bar is still shared with the seed" "$seed_bar_ino" \

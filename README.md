@@ -65,9 +65,9 @@ optionally, a `reposync.conf` naming this site's values. `-c` points at it; with
     .lock               # created automatically
 ```
 
-Keeping ROOT in its own repository is the point: the tool is site-agnostic, and
-everything specific to a deployment — which repositories exist, which group owns the
-trees, where they live — sits in that directory rather than in this one.
+ROOT normally lives in **its own git repository**, separate from this one — see
+[Two repositories](#two-repositories). The tool is site-agnostic; everything specific
+to a deployment sits over there.
 
 ```sh
 reposync-snapshot -c ~/src/reposync-sdr sdr-sle-15-sp6-module-basesystem
@@ -106,6 +106,66 @@ varsdir=/home/hamr/src/reposync-sdr/dnf/vars
 layout. The tool therefore scans the same directory dnf will read, even if the two
 ever disagree. If dnf cannot be asked, the file is parsed, and failing that
 `ROOT/dnf/repos.d` is assumed with a warning.
+
+### Two repositories
+
+The expected arrangement is two checkouts: this repository, which is the tool and
+knows nothing about any particular site, and a deployment repository holding
+`reposync.conf` and the `dnf/` tree. `-c` is what joins them.
+
+```
+~/src/reposync-snapshots/     # this repository -- the tool
+    reposync-snapshot
+    reposync-publish
+    reposync-lint
+    reposync_snapshot/
+
+~/src/reposync-sdr/           # the deployment -- ROOT
+    reposync.conf             # group, umask, snapshot-root, blob store
+    dnf/
+        dnf.conf
+        repos.d/              # which repositories exist, and their URLs
+        vars/                 # $releasever and friends
+```
+
+```sh
+reposync-snapshot -c ~/src/reposync-sdr <repoid>
+```
+
+They are separated because they change for unrelated reasons and belong to
+different people. Adding a repository to mirror, or rotating a URL, is a commit
+to the deployment; it should not require a commit here, and a second site should
+not require a fork. The split is also what makes the deployment reviewable on its
+own terms: a diff showing one `.repo` file changing is legible in a way the same
+change buried in a tool repository is not.
+
+Three things about the deployment repository are worth getting right.
+
+**Do not commit the generated directories.** `dnf/cache/`,
+`dnf/createrepo-cache/` and `snapshots/` all appear inside ROOT and are all
+derived data, the last of them enormous:
+
+```gitignore
+dnf/cache/
+dnf/createrepo-cache/
+snapshots/
+```
+
+**Do not commit credentials.** `NEXUS_TOKEN` has no home in `reposync.conf` or
+anywhere else under ROOT — see [Credentials](#credentials) for why the
+group-writable tree makes that worse than it sounds. A committed one is worse
+still.
+
+**`dnf.conf` needs absolute paths**, because dnf does not resolve them relative to
+the config file. The deployment repository is therefore tied to the path it is
+checked out at, and cloning it elsewhere means editing `dnf.conf`. `reposync.conf`
+does not have this problem — its relative paths resolve against ROOT — so prefer
+putting a path there where you have the choice.
+
+The two repositories version independently, which is the point, but it means a
+`reposync.conf` written for a newer tool can be read by an older one. Unknown keys
+are ignored rather than rejected so that this degrades to a missing setting rather
+than a refusal to run; `--dry-run` prints the values actually in effect.
 
 ### The config file
 
