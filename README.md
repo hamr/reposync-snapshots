@@ -707,8 +707,11 @@ group the host provides.
 
 Directories are created **setgid**, which is what makes this cheap: `dnf`'s downloads
 and `createrepo_c`'s `repodata/` inherit the group from their parent, so nothing has to
-chase them afterwards. The lock file and everything in `.meta/` pick up the mode from
-the umask, which is set before the first `mkdir`.
+chase them afterwards. The lock files and everything in `.meta/` pick up the mode from
+the umask, which **both** entry points set before they create anything —
+`reposync-publish` as much as `reposync-snapshot`. The sync runs from cron with a
+known umask; publishing runs from whatever shell someone happens to be sitting in,
+and the lock it creates is one the whole group has to open afterwards.
 
 ### Modes are inherited, so a run fixes its own
 
@@ -919,6 +922,34 @@ empty and permanent. Two consequences worth knowing:
 - `dnf` and `createrepo_c` inherit the descriptor, so if you `kill -9` the script, the
   lock stays held until the orphaned child also exits. This is deliberate: that orphan
   is still writing into the snapshot directory. Wait for it, or kill it too.
+
+### The publish lock, and why it is not removed on the way out
+
+`reposync-publish` takes its own lock at `snapshots/<repoid>/.publish.lock`, so two
+publishes cannot collide and publishing never blocks a sync. Unlike the sync lock it
+is *released* when the operation finishes — publishing is self-contained and may run
+more than once in a process, and `flock` is per open file description, so without the
+release a second publish would block on the first.
+
+The **file** still stays. Deleting it on completion looks tidier and quietly breaks
+the lock, because `flock` is held on the inode and not on the name:
+
+- A holds the lock, finishes, unlinks `.publish.lock`.
+- B had already opened that inode by path and is waiting on it. B now holds a lock on
+  a file with no name.
+- C runs `O_CREAT`, gets a brand-new inode, flocks it, and succeeds immediately.
+
+B and C are now publishing into the same repository. Cleanup would not be reliable
+anyway — a `kill -9`, a dropped connection or a reboot leaves the file behind — so it
+would buy nothing and cost mutual exclusion.
+
+That makes the lock's *mode* load-bearing: it is created once, by whichever member of
+the group publishes first, and opened for writing by everyone after them. At `0644` it
+locks the rest of the group out. Hence the umask above. A lock left `0644` by an
+earlier version cannot be repaired by the umask — `umask` only clears bits, and
+`O_CREAT` leaves an existing file's mode alone — so fix those once with
+`chmod g+w snapshots/*/.publish.lock`, or let the recursive
+[ownership remediation](#ownership) do it, which already covers dotfiles.
 
 Parallel runs still share `$ROOT/dnf/createrepo-cache` and dnf's `cachedir`. dnf does
 its own cache locking, and `createrepo_c` cache entries are keyed per package, so

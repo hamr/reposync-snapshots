@@ -6,11 +6,15 @@ decision, the upload and the refusals are tested as they actually compose.
     pytest
 """
 
+import os
 import shutil
+import stat
 
 import pytest
 
 from reposync_snapshot import EX_FS, EX_NEXUS, EX_OK, EX_STATE, EX_USAGE, external
+from reposync_snapshot import publish_run
+from reposync_snapshot.publish_cli import PublishOptions
 from reposync_snapshot.settings import settings
 from reposync_snapshot.publish import (
     PublishError,
@@ -622,6 +626,37 @@ def test_the_publish_lock_is_separate_from_the_sync_lock(snapshot, appliance):
     run_publish(snapshot, appliance)
     assert (snapshot.repodir / ".publish.lock").exists()
     assert not (snapshot.repodir / ".lock").exists()
+
+
+def test_the_publish_lock_is_group_writable(snapshot, appliance, monkeypatch, tmp_path):
+    # Whoever publishes first creates the lock, and everyone after them has to
+    # open that same file for writing.  Under the operator's own umask the first
+    # publish would lock out the rest of the group -- and the lock cannot be
+    # removed on the way out to dodge this, because unlinking it while another
+    # publish waits on the inode is exactly how two publishes end up running.
+    #
+    # Through publish_run rather than publish(), because the umask belongs to
+    # the entry point: a test against publish() would pass either way.
+    monkeypatch.delenv("UMASK", raising=False)      # the file is what is under test
+    config = tmp_path / "reposync.conf"
+    config.write_text('[site]\numask = "0002"\n')
+
+    was = os.umask(0o022)                           # an unhelpful inherited umask
+    try:
+        options = PublishOptions(
+            repoid=REPO,
+            snapshot_id=SNAP_ID,
+            nexus_url=appliance.url,
+            config=str(config),
+            snapshot_root=str(snapshot.repodir.parent),
+            quiet=True,
+        )
+        assert publish_run.run(options, "reposync-publish") == EX_OK
+    finally:
+        os.umask(was)
+
+    lock = snapshot.repodir / ".publish.lock"
+    assert stat.S_IMODE(os.stat(lock).st_mode) == 0o664
 
 
 def test_a_concurrent_publish_is_refused(snapshot, appliance):

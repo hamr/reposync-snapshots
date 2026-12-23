@@ -38,6 +38,16 @@ def run(opts: PublishOptions, prog: str) -> int:
             )
         except ConfigError as exc:
             raise PublishError(EX_USAGE, str(exc))
+
+        # The same umask the sync flow sets, for the same reason: .publish.lock
+        # is created by whoever publishes first and then opened for writing by
+        # everyone after them.  Left to the operator's interactive umask it lands
+        # at 0644 under the usual 022, and the second member of the group to
+        # publish cannot take the lock at all.  Publishing is the entry point
+        # most exposed to this -- the sync runs from cron with a known umask,
+        # this runs from whatever shell someone happens to have.
+        os.umask(site.umask_value())
+
         repodir = site.snaproot / opts.repoid
         snap = Snapshot(repodir, opts.snapshot_id, opts.repoid)
 
